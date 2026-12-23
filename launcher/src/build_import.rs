@@ -96,9 +96,7 @@ pub fn import(path: &Path, requested: Option<&str>) -> Result<String, String> {
         |n| n.to_string_lossy().into_owned(),
     );
     let program = read_program(path, &file)?;
-    if !is_game(&program) {
-        return Err(not_a_game(&file));
-    }
+    validate_game(&program, &file)?;
     let selected = backend::Settings::load().selected;
     let base = base_for(&backend::installed(), requested, selected.as_deref())?;
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -150,6 +148,13 @@ fn read_program(path: &Path, file: &str) -> Result<Vec<u8>, String> {
     let lower = file.to_ascii_lowercase();
     if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
         return from_tar(open()?, file);
+    }
+    if lower.starts_with("horizon-client") {
+        let mut input = open()?;
+        let mut header = [0; 4];
+        if input.read_exact(&mut header).is_ok() && platform_magic(&header) {
+            return read_at_most(open()?, file);
+        }
     }
     let zip = match zip::ZipArchive::new(open()?) {
         Ok(zip) => zip,
@@ -238,7 +243,7 @@ fn read_at_most(from: impl Read, file: &str) -> Result<Vec<u8>, String> {
 /// Whether `program` is a Horizon game for this computer: it starts as this platform's programs
 /// do (PE on Windows, Mach-O on macOS, ELF elsewhere: a Linux build picked on Windows would
 /// only fail to start) and carries the mod API mark every game since 0.2.69 does.
-fn is_game(program: &[u8]) -> bool {
+fn platform_magic(program: &[u8]) -> bool {
     let magic: &[&[u8]] = if cfg!(windows) {
         &[b"MZ"]
     } else if cfg!(target_os = "macos") {
@@ -248,7 +253,20 @@ fn is_game(program: &[u8]) -> bool {
         &[b"\x7fELF"]
     };
     magic.iter().any(|m| program.starts_with(m))
-        && horizon_mods::api_level::read_mark(program).is_some()
+}
+
+fn validate_game(program: &[u8], file: &str) -> Result<(), String> {
+    if !platform_magic(program) {
+        return Err(format!("{} (unexpected executable header)", not_a_game(file)));
+    }
+    if horizon_mods::api_level::read_mark(program).is_none() {
+        return Err(format!("{} (missing Horizon mod API marker)", not_a_game(file)));
+    }
+    Ok(())
+}
+
+fn is_game(program: &[u8]) -> bool {
+    platform_magic(program) && horizon_mods::api_level::read_mark(program).is_some()
 }
 
 /// Installs `program` in `versions` as a copy of installed version `base` with it in place of
@@ -493,10 +511,16 @@ mod tests {
             read_program(&zip_path, "a.zip").unwrap(),
             program(b"zipped")
         );
+        assert!(validate_game(b"bad", "bad").unwrap_err().contains("header"));
+        let unmarked = program(b"");
+        assert!(validate_game(&unmarked[..unmarked.len() - 27], "unmarked").unwrap_err().contains("marker"));
         let name = "horizon-client (1)";
         let plain = d.join(name);
         fs::write(&plain, program(b"plain")).unwrap();
         assert_eq!(read_program(&plain, name).unwrap(), program(b"plain"));
+        let embedded_zip = [program(b"embedded archive"), fs::read(&zip_path).unwrap()].concat();
+        fs::write(&plain, &embedded_zip).unwrap();
+        assert_eq!(read_program(&plain, name).unwrap(), embedded_zip);
         // The launcher carries the mark too.
         let launcher = d.join("horizon-launcher");
         fs::write(&launcher, program(b"launcher")).unwrap();
