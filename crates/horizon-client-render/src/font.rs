@@ -676,6 +676,22 @@ impl Font {
             true,
         )
     }
+    pub fn metrics_copy(&self) -> Self {
+        let mut font = Self::load_with(
+            &self.root,
+            self.fallback.as_deref(),
+            &HashMap::new(),
+            &[],
+            (1, 1),
+            (0, 0),
+            self.white,
+            true,
+        );
+        font.uniform = self.uniform;
+        font.japanese = self.japanese;
+        font
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load_with(
         root: &Path,

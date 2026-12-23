@@ -1992,6 +1992,13 @@ impl HudBatch {
         let mut moved = Vec::with_capacity(quads.len() + 1);
         for q in quads {
             moved.push(self.vertices.len() as u32);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            if q.iter().all(|v| v.pos[0] >= x0 && v.pos[0] <= x1 && v.pos[1] >= y0 && v.pos[1] <= y1) {
+                self.vertices.extend_from_slice(&q);
+                continue;
+            }
             let corners = [q[0], q[1], q[2], q[5]];
             let (mut x_lo, mut x_hi) = (f32::INFINITY, f32::NEG_INFINITY);
             let (mut y_lo, mut y_hi) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -2009,6 +2016,9 @@ impl HudBatch {
                 find(x_hi, y_hi),
                 find(x_lo, y_hi),
             );
+            let rect = if corners.iter().any(|v| v.color != corners[0].color || v.depth != 0.0 || v.glint_uv != [0.0; 2]) {
+                (None, None, None, None)
+            } else { rect };
             let (Some(tl), Some(tr), Some(br), Some(bl)) = rect else {
                 // Item geometry arrives as triangles: clip each against the
                 // rectangle and re-emit the fan, so a triangle straddling the
@@ -3358,6 +3368,26 @@ mod tests {
             .sum();
         // Rows 0..4 of the triangle: 16 * 16 / 2 - 12 * 12 / 2.
         assert!((area - 56.0).abs() < 1e-3, "{area}");
+    }
+
+    #[test]
+    fn clipping_a_gradient_preserves_interpolation_and_empty_bounds_draw_nothing() {
+        let mut batch = HudBatch::new([320, 240]);
+        batch.quad(
+            [[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0]],
+            [[0.0; 2]; 4],
+            u32::MAX,
+        );
+        for vertex in &mut batch.vertices {
+            if vertex.pos[1] == 0.0 {
+                vertex.color = 0xff000000;
+            }
+        }
+        batch.clip_since(0, 0.0, 4.0, 16.0, 12.0);
+        assert!(!batch.vertices.is_empty());
+        assert!(batch.vertices.iter().all(|v| v.pos[1] >= 4.0 && v.pos[1] <= 12.0 && v.color != 0xff000000 && v.color != u32::MAX));
+        batch.clip_since(0, 8.0, 0.0, 7.0, 16.0);
+        assert!(batch.vertices.is_empty());
     }
 
     #[test]
