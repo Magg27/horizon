@@ -360,8 +360,19 @@ impl Game<'_> {
     /// Run Fabric's client tick and follow the screen a mod installed. A screen
     /// opening over gameplay takes the same input as the host's own screens.
     pub(in super::super) fn fabric_screen_tick(&mut self) {
-        if let Ok(mut bridge) = get_fabric_bridge().lock() {
+        let messages = get_fabric_bridge().lock().ok().map(|mut bridge| {
             bridge.client_tick();
+            bridge.take_client_chat()
+        });
+        if let Some(messages) = messages {
+            for (message, overlay) in messages {
+                let text = horizon_client::text::Text::literal(message);
+                if overlay {
+                    self.send_overlay_message(text);
+                } else {
+                    self.system_message(text);
+                }
+            }
         }
         self.fabric_follow_screen();
     }
