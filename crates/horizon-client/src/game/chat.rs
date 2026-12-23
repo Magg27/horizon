@@ -1417,7 +1417,7 @@ impl Game<'_> {
         if let Some(command) = message.strip_prefix('/') {
             // A native mod's command first.
             if !self.client_mod_command(command)
-                && !super::fabric_bridge::intercept_client_command(command)
+                && !self.fabric_intercept_command(command)
             {
                 self.run_command(command);
             }
@@ -1507,6 +1507,11 @@ impl Game<'_> {
         let Some(style) = style else {
             return;
         };
+        if let Some(ClickEvent::RunCommand(command)) = &style.click
+            && Self::fabric_run_command_click(command, self.has_shift_down())
+        {
+            return;
+        }
         // ChatScreen.handleComponentClicked: with Shift held only an
         // insertion acts, else only the click event.
         if self.has_shift_down() {
@@ -1640,7 +1645,7 @@ impl Game<'_> {
         }
         if self.remote.is_some() {
             self.send_unattended_command(command);
-        } else if !super::fabric_bridge::intercept_client_command(command) {
+        } else if !self.fabric_intercept_command(command) {
             self.run_command(command);
         }
     }

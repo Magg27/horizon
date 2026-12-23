@@ -280,7 +280,7 @@ impl Game<'_> {
     /// unsigned packet on releases that have one. Before 1.20.5 even a command
     /// without message arguments carries the real last-seen acknowledgement.
     pub(super) fn send_command(&mut self, command: &str) {
-        if self.remote.is_some() && super::fabric_bridge::intercept_client_command(command) {
+        if self.remote.is_some() && self.fabric_intercept_command(command) {
             return;
         }
         let Some(r) = self.remote.as_mut() else {

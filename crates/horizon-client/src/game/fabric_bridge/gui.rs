@@ -365,18 +365,63 @@ impl Game<'_> {
             bridge.take_client_chat()
         });
         if let Some(messages) = messages {
-            for (message, overlay) in messages {
-                let text = horizon_client::component::to_text(&message, &mut |s| {
-                    horizon_client::text::Text::literal(s)
-                });
-                if overlay {
-                    self.send_overlay_message(text);
-                } else {
-                    self.system_message(text);
-                }
-            }
+            self.deliver_fabric_chat(messages);
         }
         self.fabric_follow_screen();
+    }
+
+    fn deliver_fabric_chat(&mut self, messages: impl IntoIterator<Item = (serde_json::Value, bool)>) {
+        for (message, overlay) in messages {
+            let text = horizon_client::component::to_text(&message, &mut |s| {
+                horizon_client::text::Text::literal(s)
+            });
+            if overlay {
+                self.send_overlay_message(text);
+            } else {
+                self.system_message(text);
+            }
+        }
+    }
+
+    pub(in super::super) fn fabric_intercept_command(&mut self, command: &str) -> bool {
+        let Some(bridge) = super::started_fabric_bridge() else {
+            return false;
+        };
+        let Ok(mut bridge) = bridge.lock() else {
+            return false;
+        };
+        let started = std::time::Instant::now();
+        let result = bridge.intercept_client_command(command);
+        let messages = bridge.take_client_chat();
+        drop(bridge);
+        if std::env::var_os("HFC_TRACE_COMMANDS").is_some() {
+            eprintln!("HFC command callback took {:?}, queued {} message(s), cancelled={}",
+                started.elapsed(), messages.len(), matches!(result, Ok(hfc_runtime::bridge::Flow::Cancel)));
+        }
+        self.deliver_fabric_chat(messages);
+        match result {
+            Ok(flow) => flow == hfc_runtime::bridge::Flow::Cancel,
+            Err(error) => {
+                log::warn!("Fabric client command callback failed: {error}");
+                true
+            }
+        }
+    }
+
+    pub(in super::super) fn fabric_run_command_click(command: &str, insert: bool) -> bool {
+        let Some(bridge) = super::started_fabric_bridge() else {
+            return false;
+        };
+        let Ok(mut bridge) = bridge.lock() else {
+            return true;
+        };
+        match bridge.intercept_run_command_click(command, insert) {
+            Ok(flow) => flow == hfc_runtime::bridge::Flow::Cancel,
+            Err(error) => {
+                log::warn!("Fabric chat click callback failed: {error}");
+                true
+            }
+        }
     }
 
     /// Follow the screen a mod installed, without running a client tick: a
@@ -390,6 +435,9 @@ impl Game<'_> {
             (false, None)
         };
         if open && screen.is_some() {
+            if self.screen == Screen::Chat {
+                self.close_chat(super::super::chat::ChatExit::Interrupted);
+            }
             match self.screen {
                 Screen::Playing => {
                     self.screen = Screen::Fabric;
