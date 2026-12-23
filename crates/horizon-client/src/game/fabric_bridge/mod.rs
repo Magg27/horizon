@@ -240,6 +240,26 @@ pub(super) fn sync_fabric_translations() {
     }
 }
 
+pub(super) fn player_list_draws(frame: &hfc_runtime::bridge::PlayerListFrame) -> Vec<hfc_runtime::minecraft::GuiDraw> {
+    let Some(bridge) = started_fabric_bridge() else {
+        return Vec::new();
+    };
+    let Ok(mut bridge) = bridge.lock() else {
+        return Vec::new();
+    };
+    let started = std::time::Instant::now();
+    let draws = match bridge.render_player_list(frame) {
+        Ok(Some(draws)) => draws,
+        Ok(None) => Vec::new(),
+        Err(error) => {
+            log::warn!("Fabric player list callback failed: {error}");
+            Vec::new()
+        }
+    };
+    eprintln!("HFC player list: {} players, {} draws in {:?}", frame.players.len(), draws.len(), started.elapsed());
+    draws
+}
+
 /// Initialize the Fabric bridge early during client startup.
 pub(super) fn init_fabric_bridge() {
     let _ = get_fabric_bridge();

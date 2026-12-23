@@ -140,6 +140,12 @@ pub(in super::super) fn replay_fabric_draws(
                 v0,
                 v1,
             } => {
+                if let Some(skin) = texture.strip_prefix("hfc:player_face/") {
+                    let mut face = Vec::new();
+                    horizon_client::tab_list::face(&mut face, skin, x, y, width, true, false, u32::MAX);
+                    horizon_client::hud_layout::paint(batch, atlas, &face);
+                    continue;
+                }
                 let name = texture.strip_prefix("minecraft:").unwrap_or(&texture);
                 // A widget identifier is `minecraft:widget/button`; the
                 // HUD atlas stores the same vanilla sprite as

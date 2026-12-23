@@ -844,15 +844,20 @@ impl Game<'_> {
             |r| r.listed_player_count(),
         );
         let has_objective = self.score.board.display_objective(sb::SLOT_LIST).is_some();
+        let fabric = key && std::env::var("HFC_PLAYER_LIST").as_deref() == Ok("1");
+        let solo = fabric && std::env::var("HFC_SOLO_TAB").as_deref() == Ok("1");
         let shown = tab_list::visible(
             // `Hud.extractRenderState` draws the list inside `if (!isHidden)`.
             !self.ui.hide_gui,
             key,
-            self.has_singleplayer_server(),
+            self.has_singleplayer_server() && !solo,
             count,
             has_objective,
         );
         let changed = self.tab_list.set_visible(shown);
+        if !shown || has_objective || !fabric {
+            self.fabric_tab_draws = None;
+        }
         if !tab_players_needed(shown, changed) {
             // World skins still need download polling and atlas residency checks.
             self.update_remote_skins();
@@ -897,6 +902,34 @@ impl Game<'_> {
         for p in players.iter_mut().filter(|p| faces.contains(&p.uuid)) {
             p.skin = self.face_skin(p.uuid, &p.skin);
         }
+        if fabric && !has_objective {
+            let (width, height) = (batch.width as i32, batch.height as i32);
+            if changed || self.fabric_tab_draws.as_ref().is_none_or(|(w, h, _)| (*w, *h) != (width, height)) {
+                let frame = hfc_runtime::bridge::PlayerListFrame {
+                    width,
+                    height,
+                    online: online_mode,
+                    header: self.tab_list.header.as_ref().map(|text| text.plain()),
+                    footer: self.tab_list.footer.as_ref().map(|text| text.plain()),
+                    players: players.iter().map(|p| hfc_runtime::bridge::ListedPlayer {
+                        uuid: p.uuid,
+                        name: p.name.clone(),
+                        latency: p.latency,
+                        game_mode: p.game_mode,
+                        list_order: p.list_order,
+                        show_hat: p.show_hat,
+                        skin: p.skin.clone(),
+                        display: Some(tab_list::name_for_display(p, &self.score.board).plain()),
+                    }).collect(),
+                };
+                let draws = super::fabric_bridge::player_list_draws(&frame);
+                self.fabric_tab_draws = Some((width, height, draws));
+            }
+            if let Some((_, _, draws)) = &self.fabric_tab_draws && !draws.is_empty() {
+                super::fabric_bridge::replay_fabric_draws(batch, &self.gui.atlas, draws.clone(), Some(self));
+                return;
+            }
+        }
         let board = &self.score.board;
         let objective = board.display_objective(sb::SLOT_LIST);
         let up = |id: u128| upside_down.contains(&id);
@@ -932,12 +965,16 @@ fn tab_players_needed(shown: bool, changed: bool) -> bool {
 fn hidden_tab_skips_players_except_for_visibility_narration() {
     use horizon_client::tab_list;
     for count in [1, 150, 1000] {
+        let fabric = key && std::env::var("HFC_PLAYER_LIST").as_deref() == Ok("1");
+        let solo = fabric && std::env::var("HFC_SOLO_TAB").as_deref() == Ok("1");
         let shown = tab_list::visible(true, false, false, count, false);
         assert!(!tab_players_needed(shown, false));
         assert!(
             tab_players_needed(shown, true),
             "closing narration needs names"
         );
+        let fabric = key && std::env::var("HFC_PLAYER_LIST").as_deref() == Ok("1");
+        let solo = fabric && std::env::var("HFC_SOLO_TAB").as_deref() == Ok("1");
         let shown = tab_list::visible(true, true, false, count, false);
         assert!(tab_players_needed(shown, false));
     }

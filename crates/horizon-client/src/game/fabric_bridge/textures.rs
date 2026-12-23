@@ -54,7 +54,8 @@ pub(super) fn upload_fabric_textures(
             continue;
         };
         let name = texture.strip_prefix("minecraft:").unwrap_or(texture);
-        if atlas.sprites.contains_key(name)
+        if name.starts_with("hfc:player_face/")
+            || atlas.sprites.contains_key(name)
             || atlas.sprites.contains_key(&format!("gui/sprites/{name}"))
             || wanted.contains(&texture.as_str())
         {
