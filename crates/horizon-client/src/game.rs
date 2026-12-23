@@ -3184,7 +3184,7 @@ struct Game<'a> {
     border_state: horizon_client::border_render::BorderRenderState,
     /// `Hud.tabList`: the player list's header, footer and heart states.
     tab_list: horizon_client::tab_list::TabList,
-    fabric_tab_draws: Option<(i32, i32, Vec<hfc_runtime::minecraft::GuiDraw>)>,
+    fabric_tab_draws: Option<(i32, i32, std::time::Instant, std::time::Duration, Vec<hfc_runtime::minecraft::GuiDraw>)>,
     subtitles: subtitle_hud::SubtitleState,
     adv: advancements::AdvState,
     restore_player_state: bool,

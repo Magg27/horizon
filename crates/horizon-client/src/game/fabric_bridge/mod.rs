@@ -143,90 +143,14 @@ fn get_fabric_bridge() -> &'static Mutex<hfc_runtime::bridge::FabricBridge> {
 /// Classes are then loaded from the same bytes a JVM would read, on demand,
 /// instead of the runtime carrying a hand-written copy of each one.
 fn add_vanilla_classes(bridge: &mut hfc_runtime::bridge::FabricBridge) {
-    let Some(root) = minecraft_root() else {
-        log::info!("No Minecraft installation found for the Fabric classpath");
+    use horizon_core::version::{JAVA_VERSION, VERSION_ID};
+    let Some(root) = hfc_runtime::discovery::minecraft_dir_for(VERSION_ID) else {
+        log::warn!("Minecraft {VERSION_ID} installation not found for the Fabric classpath");
         return;
     };
-
-    if let Some(client) = newest_version_jar(&root) {
-        let _ = bridge.add_jar(&client).map_err(|e| {
-            log::warn!("Failed to index {}: {e}", client.display());
-        });
+    if let Err(error) = hfc_runtime::discovery::load_vanilla_classpath(bridge, &root, VERSION_ID, JAVA_VERSION) {
+        log::warn!("Failed to load the Fabric classpath: {error}");
     }
-
-    let mut libraries = Vec::new();
-    collect_jars(&root.join("libraries"), &mut libraries);
-    libraries.sort();
-    for jar in &libraries {
-        if let Err(e) = bridge.add_jar(jar) {
-            log::warn!("Failed to index {}: {e}", jar.display());
-        }
-    }
-
-    if let Some(image) = find_jimage(&root.join("runtime")) {
-        let _ = bridge.add_jimage(&image).map_err(|e| {
-            log::warn!("Failed to index {}: {e}", image.display());
-        });
-    }
-}
-
-fn minecraft_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut candidates = Vec::new();
-    if let Some(dir) = std::env::var_os("HORIZON_MINECRAFT_DIR") {
-        candidates.push(PathBuf::from(dir));
-    }
-    if let Some(home) = home {
-        candidates.push(home.join(".local/share/horizon-launcher/minecraft"));
-        candidates.push(home.join(".minecraft"));
-    }
-    candidates.into_iter().find(|dir| dir.is_dir())
-}
-
-fn newest_version_jar(root: &std::path::Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(root.join("versions")).ok()?;
-    let mut jars: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| {
-            entry
-                .path()
-                .join(format!("{}.jar", entry.file_name().to_string_lossy()))
-        })
-        .filter(|jar| jar.is_file())
-        .collect();
-    jars.sort();
-    jars.pop()
-}
-
-fn collect_jars(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_jars(&path, out);
-        } else if path.extension().and_then(|s| s.to_str()) == Some("jar") {
-            out.push(path);
-        }
-    }
-}
-
-fn find_jimage(dir: &std::path::Path) -> Option<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return None;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_jimage(&path) {
-                return Some(found);
-            }
-        } else if path.file_name().and_then(|s| s.to_str()) == Some("modules") {
-            return Some(path);
-        }
-    }
-    None
 }
 
 /// Sync active Fabric mod translations into Horizon's global Language dictionary.
@@ -276,7 +200,9 @@ pub(super) fn player_list_draws(frame: &hfc_runtime::bridge::PlayerListFrame, at
             Vec::new()
         }
     };
-    eprintln!("HFC player list: {} players, {} draws in {:?}", frame.players.len(), draws.len(), started.elapsed());
+    if std::env::var("HFC_PROFILE_PLAYER_LIST").as_deref() == Ok("1") {
+        eprintln!("HFC player list: {} players, {} draws in {:?}", frame.players.len(), draws.len(), started.elapsed());
+    }
     draws
 }
 
