@@ -53,6 +53,45 @@ pub(in super::super) fn translate_draw(draw: &mut GuiDraw, dx: i32, dy: i32) {
     }
 }
 
+pub(in super::super) fn host_component(text: &horizon_client::text::Text) -> serde_json::Value {
+    use horizon_client::text::{InlineObject, Text};
+    let parts: Vec<_> = text.resolved().spans.iter().map(|span| {
+        let mut part = Text::default();
+        part.spans.push(span.clone());
+        let mut component = part.component();
+        match &span.style.inline_object {
+            Some(InlineObject::Atlas { atlas, sprite, fallback }) => {
+                component.as_object_mut().unwrap().remove("text");
+                component["object"] = serde_json::json!("atlas");
+                component["atlas"] = serde_json::json!(atlas);
+                component["sprite"] = serde_json::json!(sprite);
+                component["fallback"] = serde_json::json!(fallback);
+            }
+            Some(InlineObject::Player { profile, hat, fallback }) => {
+                component.as_object_mut().unwrap().remove("text");
+                component["object"] = serde_json::json!("player");
+                component["player"] = profile.clone();
+                component["hat"] = serde_json::json!(hat);
+                component["fallback"] = serde_json::json!(fallback);
+            }
+            None => {}
+        }
+        component
+    }).collect();
+    serde_json::json!({"text": "", "extra": parts})
+}
+
+pub(super) fn sync_gui_font(bridge: &mut hfc_runtime::bridge::FabricBridge, atlas: &horizon_client::hud::HudAtlas) {
+    let epoch = (atlas.revision << 2) | (atlas.font.epoch() & 3);
+    if bridge.interp.heap.gui_font.epoch() != Some(epoch) {
+        let font = atlas.font.metrics_copy();
+        bridge.interp.heap.gui_font.set(epoch, move |component| {
+            let text = horizon_client::component::to_text(component, &mut |s| horizon_client::text::Text::literal(s));
+            font.width_text(&text) as i32
+        });
+    }
+}
+
 /// Replay a recorded `GuiGraphicsExtractor` display list through the
 /// HUD batch. Fabric screens and host-menu contribution widgets share it.
 pub(in super::super) fn replay_fabric_draws(
@@ -64,7 +103,8 @@ pub(in super::super) fn replay_fabric_draws(
     // Every caller replays through here, so the images the blits name (a mod's
     // icons and sprites) are in the atlas whichever screen opened them.
     upload_fabric_textures(batch, atlas, &draws);
-    let mut scissors: Vec<(usize, (f32, f32, f32, f32))> = Vec::new();
+    let mut scissors: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut clip_start = batch.vertices.len();
     for draw in draws {
         match draw {
             hfc_runtime::minecraft::GuiDraw::Fill {
@@ -96,9 +136,19 @@ pub(in super::super) fn replay_fabric_draws(
                     batch.fill_gradient(atlas, (x, y, w, h), from, to);
                 }
             }
-            hfc_runtime::minecraft::GuiDraw::Text { text, x, y, color } => {
-                if !text.is_empty() && text != "null" && !text.starts_with("[Object ") {
-                    batch.text(atlas, &text, x as f32, y as f32, abgr(color as u32), true);
+            hfc_runtime::minecraft::GuiDraw::Text { text, x, y, color, component, matrix, subpixel, shadow } => {
+                let (x, y) = (x as f32 + subpixel[0], y as f32 + subpixel[1]);
+                let start = batch.vertices.len();
+                if let Some(component) = component {
+                    let styled = horizon_client::component::to_text(&component, &mut |s| horizon_client::text::Text::literal(s));
+                    batch.text_styled(atlas, &styled, x, y, abgr(color as u32), shadow);
+                } else if !text.is_empty() && text != "null" && !text.starts_with("[Object ") {
+                    batch.text(atlas, &text, x, y, abgr(color as u32), shadow);
+                }
+                let [a, b, c, d] = matrix;
+                for vertex in &mut batch.vertices[start..] {
+                    let [dx, dy] = [vertex.pos[0] - x, vertex.pos[1] - y];
+                    vertex.pos = [x + a * dx + c * dy, y + b * dx + d * dy];
                 }
             }
             hfc_runtime::minecraft::GuiDraw::Item {
@@ -259,22 +309,26 @@ pub(in super::super) fn replay_fabric_draws(
                 }
             }
             hfc_runtime::minecraft::GuiDraw::Scissor { x1, y1, x2, y2 } => {
-                scissors.push((
-                    batch.vertices.len(),
-                    (x1 as f32, y1 as f32, x2 as f32, y2 as f32),
-                ));
+                let mut bounds = (x1 as f32, y1 as f32, x2 as f32, y2 as f32);
+                if let Some(&(x1, y1, x2, y2)) = scissors.last() {
+                    batch.clip_since(clip_start, x1, y1, x2, y2);
+                    bounds = (bounds.0.max(x1), bounds.1.max(y1), bounds.2.min(x2), bounds.3.min(y2));
+                }
+                scissors.push(bounds);
+                clip_start = batch.vertices.len();
             }
             hfc_runtime::minecraft::GuiDraw::ScissorOff => {
-                if let Some((start, (x1, y1, x2, y2))) = scissors.pop() {
-                    batch.clip_since(start, x1, y1, x2, y2);
+                if let Some((x1, y1, x2, y2)) = scissors.pop() {
+                    batch.clip_since(clip_start, x1, y1, x2, y2);
+                    clip_start = batch.vertices.len();
                 }
             }
         }
     }
     // A screen that leaves a scissor enabled still only paints inside the
     // last bounds it set.
-    for (start, (x1, y1, x2, y2)) in scissors.into_iter().rev() {
-        batch.clip_since(start, x1, y1, x2, y2);
+    if let Some((x1, y1, x2, y2)) = scissors.pop() {
+        batch.clip_since(clip_start, x1, y1, x2, y2);
     }
 }
 
@@ -287,13 +341,12 @@ pub(in super::super) fn fabric_screen_open() -> bool {
 }
 
 /// The open Fabric screen's display list, for a host menu that draws it.
-pub(in super::super) fn fabric_screen_draws(width: i32, height: i32) -> Vec<GuiDraw> {
+pub(in super::super) fn fabric_screen_draws(width: i32, height: i32, atlas: &horizon_client::hud::HudAtlas) -> Vec<GuiDraw> {
     match get_fabric_bridge().lock() {
-        Ok(mut bridge) => bridge
-            .render_screen(width, height, 0.0)
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
+        Ok(mut bridge) => {
+            sync_gui_font(&mut bridge, atlas);
+            bridge.render_screen(width, height, 0.0).ok().flatten().unwrap_or_default()
+        },
         Err(_) => Vec::new(),
     }
 }
@@ -541,11 +594,10 @@ impl Game<'_> {
         // Every frame, so a click's request runs while the game is paused.
         apply_fabric_host_requests(&mut self.clipboard);
         let draws = match get_fabric_bridge().lock() {
-            Ok(mut bridge) => bridge
-                .render_screen(batch.width as i32, batch.height as i32, 0.0)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
+            Ok(mut bridge) => {
+                sync_gui_font(&mut bridge, &self.gui.atlas);
+                bridge.render_screen(batch.width as i32, batch.height as i32, 0.0).ok().flatten().unwrap_or_default()
+            },
             Err(_) => return,
         };
         replay_fabric_draws(batch, &self.gui.atlas, draws, Some(self));

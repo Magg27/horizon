@@ -856,7 +856,9 @@ impl Game<'_> {
         );
         let changed = self.tab_list.set_visible(shown);
         if !shown || has_objective || !fabric {
-            self.fabric_tab_draws = None;
+            if self.fabric_tab_draws.take().is_some() {
+                super::fabric_bridge::hide_player_list();
+            }
         }
         if !tab_players_needed(shown, changed) {
             // World skins still need download polling and atlas residency checks.
@@ -909,8 +911,8 @@ impl Game<'_> {
                     width,
                     height,
                     online: online_mode,
-                    header: self.tab_list.header.as_ref().map(|text| text.plain()),
-                    footer: self.tab_list.footer.as_ref().map(|text| text.plain()),
+                    header: self.tab_list.header.as_ref().map(super::fabric_bridge::host_component),
+                    footer: self.tab_list.footer.as_ref().map(super::fabric_bridge::host_component),
                     players: players.iter().map(|p| hfc_runtime::bridge::ListedPlayer {
                         uuid: p.uuid,
                         name: p.name.clone(),
@@ -919,10 +921,10 @@ impl Game<'_> {
                         list_order: p.list_order,
                         show_hat: p.show_hat,
                         skin: p.skin.clone(),
-                        display: Some(tab_list::name_for_display(p, &self.score.board).plain()),
+                        display: Some(super::fabric_bridge::host_component(&tab_list::name_for_display(p, &self.score.board))),
                     }).collect(),
                 };
-                let draws = super::fabric_bridge::player_list_draws(&frame);
+                let draws = super::fabric_bridge::player_list_draws(&frame, &self.gui.atlas);
                 self.fabric_tab_draws = Some((width, height, draws));
             }
             if let Some((_, _, draws)) = &self.fabric_tab_draws && !draws.is_empty() {

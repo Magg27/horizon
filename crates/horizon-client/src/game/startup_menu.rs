@@ -1331,7 +1331,7 @@ impl Loading {
             } else {
                 fabric_bridge::apply_fabric_host_requests(&mut self.menu.clipboard);
                 let draws =
-                    fabric_bridge::fabric_screen_draws(batch.width as i32, batch.height as i32);
+                    fabric_bridge::fabric_screen_draws(batch.width as i32, batch.height as i32, &gui.atlas);
                 fabric_bridge::replay_fabric_draws(batch, &gui.atlas, draws, None);
                 return;
             }

@@ -240,13 +240,33 @@ pub(super) fn sync_fabric_translations() {
     }
 }
 
-pub(super) fn player_list_draws(frame: &hfc_runtime::bridge::PlayerListFrame) -> Vec<hfc_runtime::minecraft::GuiDraw> {
+pub(super) fn reset_player_list() {
+    if let Some(bridge) = started_fabric_bridge()
+        && let Ok(mut bridge) = bridge.lock()
+    {
+        bridge.reset_player_list();
+    }
+}
+
+pub(super) fn hide_player_list() {
+    if let Some(bridge) = started_fabric_bridge()
+        && let Ok(mut bridge) = bridge.lock()
+        && let Err(error) = bridge.set_player_list_visible(false)
+    {
+        log::warn!("Fabric player list visibility callback failed: {error}");
+    }
+}
+
+pub(super) use gui::host_component;
+
+pub(super) fn player_list_draws(frame: &hfc_runtime::bridge::PlayerListFrame, atlas: &horizon_client::hud::HudAtlas) -> Vec<hfc_runtime::minecraft::GuiDraw> {
     let Some(bridge) = started_fabric_bridge() else {
         return Vec::new();
     };
     let Ok(mut bridge) = bridge.lock() else {
         return Vec::new();
     };
+    gui::sync_gui_font(&mut bridge, atlas);
     let started = std::time::Instant::now();
     let draws = match bridge.render_player_list(frame) {
         Ok(Some(draws)) => draws,

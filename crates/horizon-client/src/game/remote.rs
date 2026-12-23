@@ -982,6 +982,8 @@ impl Game<'_> {
         lan: bool,
         realm: bool,
     ) -> Result<()> {
+        self.fabric_tab_draws = None;
+        super::fabric_bridge::reset_player_list();
         self.realm_session = realm;
         self.reset_tutorial();
         self.perf.world_opening();
