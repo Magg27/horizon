@@ -38,6 +38,13 @@ struct Thread {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
+impl Thread {
+    fn stop(mut self) -> std::thread::Result<()> {
+        self.jobs.take();
+        self.handle.take().map_or(Ok(()), |handle| handle.join())
+    }
+}
+
 /// What the submit thread sent back, once it is taken in by [`Queue::wait`].
 struct Landing {
     done: mpsc::Receiver<wgpu::SubmissionIndex>,
@@ -147,6 +154,15 @@ impl Queue {
         }
         self.pending.store(false, Ordering::Release);
     }
+    pub(super) fn shutdown(&mut self) {
+        if let Some(thread) = self.thread.take()
+            && thread.stop().is_err()
+        {
+            log::warn!("Horizon renderer: the submit thread failed during shutdown");
+        }
+        self.pending.store(false, Ordering::Release);
+        *self.lock() = None;
+    }
     /// How long the window's thread waited for the submit thread since the last call: in a
     /// GPU-bound view, the previous frame's submission and present hold up every use of the
     /// queue (uploads in the frame's first half too), and that is waiting, not the frame's work.
@@ -169,15 +185,16 @@ impl Deref for Queue {
     }
 }
 
+impl Drop for super::Renderer {
+    fn drop(&mut self) {
+        self.frame_gen.stop();
+        self.queue.shutdown();
+    }
+}
+
 impl Drop for Queue {
     fn drop(&mut self) {
-        self.wait();
-        if let Some(thread) = &mut self.thread {
-            thread.jobs.take();
-            if let Some(handle) = thread.handle.take() {
-                let _ = handle.join();
-            }
-        }
+        self.shutdown();
     }
 }
 
@@ -198,6 +215,44 @@ mod tests {
             usage,
             mapped_at_creation: false,
         })
+    }
+
+    #[test]
+    fn stopping_the_worker_closes_its_channel_and_joins_it() {
+        let (jobs, receiver) = mpsc::channel::<Job>();
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_finished = finished.clone();
+        let handle = std::thread::spawn(move || {
+            assert!(receiver.recv().is_err());
+            worker_finished.store(true, Ordering::Release);
+        });
+        let thread = Thread { jobs: Some(jobs), handle: Some(handle) };
+        thread.stop().unwrap();
+        assert!(finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn shutdown_completes_a_pending_frame_before_returning() {
+        let Some((device, queue)) = device() else {
+            eprintln!("Skipping GPU submit test: no adapter");
+            return;
+        };
+        let mut queue = Queue::new(queue, true);
+        assert!(queue.threaded());
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_finished = finished.clone();
+        let job = Job {
+            encoder: device.create_command_encoder(&Default::default()),
+            surface: None,
+            after: Some(Box::new(move || worker_finished.store(true, Ordering::Release))),
+        };
+        assert!(queue.submit_later(job).is_ok());
+        queue.shutdown();
+        assert!(finished.load(Ordering::Acquire));
+        assert!(!queue.threaded());
+        assert!(!queue.pending.load(Ordering::Acquire));
+        queue.shutdown();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }
 
     #[test]
