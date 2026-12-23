@@ -240,6 +240,22 @@ pub(super) fn sync_fabric_translations() {
     }
 }
 
+pub(super) fn intercept_client_command(command: &str) -> bool {
+    let Some(bridge) = started_fabric_bridge() else {
+        return false;
+    };
+    let Ok(mut bridge) = bridge.lock() else {
+        return false;
+    };
+    match bridge.intercept_client_command(command) {
+        Ok(flow) => flow == hfc_runtime::bridge::Flow::Cancel,
+        Err(error) => {
+            log::warn!("Fabric client command callback failed: {error}");
+            true
+        }
+    }
+}
+
 /// Initialize the Fabric bridge early during client startup.
 pub(super) fn init_fabric_bridge() {
     let _ = get_fabric_bridge();
