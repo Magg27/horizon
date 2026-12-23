@@ -366,7 +366,9 @@ impl Game<'_> {
         });
         if let Some(messages) = messages {
             for (message, overlay) in messages {
-                let text = horizon_client::text::Text::literal(message);
+                let text = horizon_client::component::to_text(&message, &mut |s| {
+                    horizon_client::text::Text::literal(s)
+                });
                 if overlay {
                     self.send_overlay_message(text);
                 } else {

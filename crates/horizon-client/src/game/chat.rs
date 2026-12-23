@@ -1640,7 +1640,7 @@ impl Game<'_> {
         }
         if self.remote.is_some() {
             self.send_unattended_command(command);
-        } else {
+        } else if !super::fabric_bridge::intercept_client_command(command) {
             self.run_command(command);
         }
     }
