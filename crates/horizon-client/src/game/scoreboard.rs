@@ -920,7 +920,11 @@ impl Game<'_> {
                         game_mode: p.game_mode,
                         list_order: p.list_order,
                         show_hat: p.show_hat,
-                        skin: p.skin.clone(),
+                        skin: if self.gui.atlas.sprites.contains_key(&p.skin) {
+                            p.skin.clone()
+                        } else {
+                            tab_list::default_skin(p.uuid).to_owned()
+                        },
                         display: Some(super::fabric_bridge::host_component(&tab_list::name_for_display(p, &self.score.board))),
                     }).collect(),
                 };
@@ -967,16 +971,12 @@ fn tab_players_needed(shown: bool, changed: bool) -> bool {
 fn hidden_tab_skips_players_except_for_visibility_narration() {
     use horizon_client::tab_list;
     for count in [1, 150, 1000] {
-        let fabric = key && std::env::var("HFC_PLAYER_LIST").as_deref() == Ok("1");
-        let solo = fabric && std::env::var("HFC_SOLO_TAB").as_deref() == Ok("1");
         let shown = tab_list::visible(true, false, false, count, false);
         assert!(!tab_players_needed(shown, false));
         assert!(
             tab_players_needed(shown, true),
             "closing narration needs names"
         );
-        let fabric = key && std::env::var("HFC_PLAYER_LIST").as_deref() == Ok("1");
-        let solo = fabric && std::env::var("HFC_SOLO_TAB").as_deref() == Ok("1");
         let shown = tab_list::visible(true, true, false, count, false);
         assert!(tab_players_needed(shown, false));
     }
