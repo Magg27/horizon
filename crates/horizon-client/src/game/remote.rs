@@ -982,8 +982,7 @@ impl Game<'_> {
         lan: bool,
         realm: bool,
     ) -> Result<()> {
-        self.fabric_tab_draws = None;
-        super::fabric_bridge::reset_player_list();
+        self.fabric_tab.reset();
         self.realm_session = realm;
         self.reset_tutorial();
         self.perf.world_opening();
@@ -1635,6 +1634,7 @@ impl Game<'_> {
     /// (a proxy's reconfiguration too), but the chat: joining clears it and a
     /// reconfiguration keeps it (`ChatComponent.storeState`).
     fn hud_disconnected(&mut self) {
+        self.fabric_tab.reset();
         self.tab_list.reset();
         self.boss_overlay.reset();
         self.adv.toasts.clear();

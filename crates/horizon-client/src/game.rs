@@ -3184,7 +3184,8 @@ struct Game<'a> {
     border_state: horizon_client::border_render::BorderRenderState,
     /// `Hud.tabList`: the player list's header, footer and heart states.
     tab_list: horizon_client::tab_list::TabList,
-    fabric_tab_draws: Option<(i32, i32, std::time::Instant, std::time::Duration, Vec<hfc_runtime::minecraft::GuiDraw>)>,
+    fabric_tab: fabric_bridge::TabCache,
+    fabric_pending_ticks: usize,
     subtitles: subtitle_hud::SubtitleState,
     adv: advancements::AdvState,
     restore_player_state: bool,
@@ -6273,6 +6274,10 @@ impl Game<'_> {
         {
             let tw = HudBatch::text_width(atlas, text);
             batch.text(atlas, text, (w - tw) / 2.0, h - 59.0, u32::MAX, true);
+        }
+        if !show_hud || self.screen == Screen::Chat {
+            self.fabric_tab.poll();
+            self.fabric_tab.hide();
         }
         // The chat screen draws the focused chat itself; F1 hides the rest.
         if self.screen == Screen::Chat {
@@ -12470,7 +12475,8 @@ impl<'a> Game<'a> {
             border_section: None,
             border_state: Default::default(),
             tab_list: Default::default(),
-            fabric_tab_draws: None,
+            fabric_tab: Default::default(),
+            fabric_pending_ticks: 0,
             subtitles: Default::default(),
             adv: Default::default(),
             restore_player_state: true,

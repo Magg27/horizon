@@ -403,8 +403,14 @@ pub(in super::super) fn apply_fabric_host_requests(
         Ok(mut bridge) => bridge.take_host_requests(),
         Err(_) => return,
     };
+    dispatch_fabric_host_requests(clipboard, requests);
+}
+
+fn dispatch_fabric_host_requests(
+    clipboard: &mut impl horizon_client::clipboard::Clipboard,
+    requests: Vec<hfc_runtime::bridge::HostRequest>,
+) {
     for request in requests {
-        eprintln!("Horizon: Fabric request {request:?}");
         match request {
             hfc_runtime::bridge::HostRequest::OpenUri(uri) => super::super::packs::open_uri(&uri),
             hfc_runtime::bridge::HostRequest::OpenPath(path) => {
@@ -419,14 +425,23 @@ impl Game<'_> {
     /// Run Fabric's client tick and follow the screen a mod installed. A screen
     /// opening over gameplay takes the same input as the host's own screens.
     pub(in super::super) fn fabric_screen_tick(&mut self) {
-        let messages = get_fabric_bridge().lock().ok().map(|mut bridge| {
+        self.fabric_pending_ticks = self.fabric_pending_ticks.saturating_add(1);
+        let Ok(mut bridge) = get_fabric_bridge().try_lock() else {
+            return;
+        };
+        let count = self.fabric_pending_ticks.min(4);
+        self.fabric_pending_ticks -= count;
+        for _ in 0..count {
             bridge.client_tick();
-            bridge.take_client_chat()
-        });
-        if let Some(messages) = messages {
-            self.deliver_fabric_chat(messages);
         }
-        self.fabric_follow_screen();
+        let messages = bridge.take_client_chat();
+        let requests = bridge.take_host_requests();
+        let open = bridge.has_screen();
+        let screen = bridge.current_screen().is_some();
+        drop(bridge);
+        self.deliver_fabric_chat(messages);
+        dispatch_fabric_host_requests(&mut self.clipboard, requests);
+        self.fabric_follow_screen_state(open, screen);
     }
 
     fn deliver_fabric_chat(&mut self, messages: impl IntoIterator<Item = (serde_json::Value, bool)>) {
@@ -493,7 +508,11 @@ impl Game<'_> {
         } else {
             (false, None)
         };
-        if open && screen.is_some() {
+        self.fabric_follow_screen_state(open, screen.is_some());
+    }
+
+    fn fabric_follow_screen_state(&mut self, open: bool, screen: bool) {
+        if open && screen {
             if self.screen == Screen::Chat {
                 self.close_chat(super::super::chat::ChatExit::Interrupted);
             }

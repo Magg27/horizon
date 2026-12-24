@@ -677,19 +677,30 @@ impl Font {
         )
     }
     pub fn metrics_copy(&self) -> Self {
-        let mut font = Self::load_with(
-            &self.root,
-            self.fallback.as_deref(),
-            &HashMap::new(),
-            &[],
-            (1, 1),
-            (0, 0),
-            self.white,
-            true,
-        );
-        font.uniform = self.uniform;
-        font.japanese = self.japanese;
-        font
+        self.metrics_loader()()
+    }
+
+    pub fn metrics_loader(&self) -> impl FnOnce() -> Self + Send + 'static {
+        let root = self.root.clone();
+        let fallback = self.fallback.clone();
+        let white = self.white;
+        let uniform = self.uniform;
+        let japanese = self.japanese;
+        move || {
+            let mut font = Self::load_with(
+                &root,
+                fallback.as_deref(),
+                &HashMap::new(),
+                &[],
+                (1, 1),
+                (0, 0),
+                white,
+                true,
+            );
+            font.uniform = uniform;
+            font.japanese = japanese;
+            font
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

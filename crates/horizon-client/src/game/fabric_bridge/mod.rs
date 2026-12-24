@@ -164,47 +164,10 @@ pub(super) fn sync_fabric_translations() {
     }
 }
 
-pub(super) fn reset_player_list() {
-    if let Some(bridge) = started_fabric_bridge()
-        && let Ok(mut bridge) = bridge.lock()
-    {
-        bridge.reset_player_list();
-    }
-}
-
-pub(super) fn hide_player_list() {
-    if let Some(bridge) = started_fabric_bridge()
-        && let Ok(mut bridge) = bridge.lock()
-        && let Err(error) = bridge.set_player_list_visible(false)
-    {
-        log::warn!("Fabric player list visibility callback failed: {error}");
-    }
-}
-
 pub(super) use gui::host_component;
+pub(super) use player_list::TabCache;
 
-pub(super) fn player_list_draws(frame: &hfc_runtime::bridge::PlayerListFrame, atlas: &horizon_client::hud::HudAtlas) -> Vec<hfc_runtime::minecraft::GuiDraw> {
-    let Some(bridge) = started_fabric_bridge() else {
-        return Vec::new();
-    };
-    let Ok(mut bridge) = bridge.lock() else {
-        return Vec::new();
-    };
-    gui::sync_gui_font(&mut bridge, atlas);
-    let started = std::time::Instant::now();
-    let draws = match bridge.render_player_list(frame) {
-        Ok(Some(draws)) => draws,
-        Ok(None) => Vec::new(),
-        Err(error) => {
-            log::warn!("Fabric player list callback failed: {error}");
-            Vec::new()
-        }
-    };
-    if std::env::var("HFC_PROFILE_PLAYER_LIST").as_deref() == Ok("1") {
-        eprintln!("HFC player list: {} players, {} draws in {:?}", frame.players.len(), draws.len(), started.elapsed());
-    }
-    draws
-}
+mod player_list;
 
 /// Initialize the Fabric bridge early during client startup.
 pub(super) fn init_fabric_bridge() {

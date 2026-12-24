@@ -75,7 +75,7 @@ pub(super) fn upload_fabric_textures(
         return;
     }
     let images: Vec<(String, Option<hfc_runtime::minecraft::PngImage>)> =
-        match get_fabric_bridge().lock() {
+        match get_fabric_bridge().try_lock() {
             Ok(mut bridge) => wanted
                 .iter()
                 .map(|name| (name.to_string(), bridge.gui_texture(name)))

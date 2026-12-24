@@ -855,10 +855,9 @@ impl Game<'_> {
             has_objective,
         );
         let changed = self.tab_list.set_visible(shown);
+        self.fabric_tab.poll();
         if !shown || has_objective || !fabric {
-            if self.fabric_tab_draws.take().is_some() {
-                super::fabric_bridge::hide_player_list();
-            }
+            self.fabric_tab.hide();
         }
         if !tab_players_needed(shown, changed) {
             // World skins still need download polling and atlas residency checks.
@@ -906,10 +905,7 @@ impl Game<'_> {
         }
         if fabric && !has_objective {
             let (width, height) = (batch.width as i32, batch.height as i32);
-            if changed || fabric_tab_refresh_due(
-                self.fabric_tab_draws.as_ref().map(|(w, h, at, elapsed, _)| (*w, *h, *at, *elapsed)),
-                width, height, std::time::Instant::now(),
-            ) {
+            if self.fabric_pending_ticks == 0 && self.fabric_tab.refresh_due(width, height, &self.gui.atlas) {
                 let frame = hfc_runtime::bridge::PlayerListFrame {
                     width,
                     height,
@@ -931,13 +927,10 @@ impl Game<'_> {
                         display: Some(super::fabric_bridge::host_component(&tab_list::name_for_display(p, &self.score.board))),
                     }).collect(),
                 };
-                let started = std::time::Instant::now();
-                let draws = super::fabric_bridge::player_list_draws(&frame, &self.gui.atlas);
-                let finished = std::time::Instant::now();
-                self.fabric_tab_draws = Some((width, height, finished, finished.duration_since(started), draws));
+                self.fabric_tab.submit(frame, &self.gui.atlas);
             }
-            if let Some((_, _, _, _, draws)) = &self.fabric_tab_draws && !draws.is_empty() {
-                super::fabric_bridge::replay_fabric_draws(batch, &self.gui.atlas, draws.clone(), Some(self));
+            if let Some(draws) = self.fabric_tab.draws(width, height, &self.gui.atlas) {
+                super::fabric_bridge::replay_fabric_draws(batch, &self.gui.atlas, draws.to_vec(), Some(self));
                 return;
             }
         }
@@ -1242,33 +1235,3 @@ mod empty_tag_tests;
 mod guest_advancement_tests;
 
 
-fn fabric_tab_refresh_due(
-    cached: Option<(i32, i32, std::time::Instant, std::time::Duration)>,
-    width: i32,
-    height: i32,
-    now: std::time::Instant,
-) -> bool {
-    cached.is_none_or(|(w, h, at, elapsed)| {
-        (w, h) != (width, height)
-            || now.saturating_duration_since(at) >= std::time::Duration::from_millis(250).max(elapsed.saturating_mul(4))
-    })
-}
-
-#[cfg(test)]
-mod fabric_tab_refresh_tests {
-    use super::fabric_tab_refresh_due;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn held_overlay_refreshes_without_reopening() {
-        let now = Instant::now();
-        let cached = Some((640, 360, now, Duration::from_millis(10)));
-        assert!(fabric_tab_refresh_due(None, 640, 360, now));
-        assert!(!fabric_tab_refresh_due(cached, 640, 360, now + Duration::from_millis(249)));
-        assert!(fabric_tab_refresh_due(cached, 640, 360, now + Duration::from_millis(250)));
-        assert!(fabric_tab_refresh_due(cached, 800, 360, now));
-        let slow = Some((640, 360, now, Duration::from_millis(100)));
-        assert!(!fabric_tab_refresh_due(slow, 640, 360, now + Duration::from_millis(399)));
-        assert!(fabric_tab_refresh_due(slow, 640, 360, now + Duration::from_millis(400)));
-    }
-}
