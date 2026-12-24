@@ -25,6 +25,7 @@ pub(in super::super) struct TabCache {
     font_epoch: Option<u64>,
     presentation: FirstPresentation,
     first_published: bool,
+    warm_presented: bool,
     geometry: Option<Geometry>,
     names: NameCache,
 }
@@ -137,6 +138,8 @@ impl TabCache {
                 self.cached = Some(extracted);
             }
             Some(Err(_)) => {
+                self.cached = None;
+                self.geometry = None;
                 self.presentation.resolve();
                 log::warn!("Fabric player-list worker panicked");
             }
@@ -166,10 +169,13 @@ impl TabCache {
     pub fn hide(&mut self) {
         self.presentation.hide();
         self.first_published = false;
-        if self.visible {
-            self.visible = false;
+        self.warm_presented = false;
+        if self.cached.as_ref().is_some_and(|cached| cached.completed.elapsed() > Duration::from_secs(30)) {
             self.cached = None;
             self.geometry = None;
+        }
+        if self.visible {
+            self.visible = false;
             self.worker.invalidate();
             self.hide_pending = true;
         }
@@ -236,11 +242,12 @@ impl TabCache {
     pub fn refresh_due(&self, width: i32, height: i32, atlas: &HudAtlas) -> bool {
         !self.worker.busy()
             && !self.hide_pending
-            && refresh_due(
-                self.cached.as_ref(),
-                (width, height, epoch(atlas)),
-                Instant::now(),
-            )
+            && (!self.visible
+                || refresh_due(
+                    self.cached.as_ref(),
+                    (width, height, epoch(atlas)),
+                    Instant::now(),
+                ))
     }
 
     pub fn submit(
@@ -255,7 +262,7 @@ impl TabCache {
         };
         let key = (frame.width, frame.height, epoch(atlas));
         let font = (self.font_epoch != Some(key.2)).then(|| atlas.font.metrics_loader());
-        let first_attempt = self.cached.is_none();
+        let first_attempt = !self.visible;
         match self.worker.start(move || {
             let wait = Instant::now();
             let mut bridge = match bridge.lock() {
@@ -311,6 +318,8 @@ impl TabCache {
             }
             Ok(false) => false,
             Err(error) => {
+                self.cached = None;
+                self.geometry = None;
                 self.presentation.resolve();
                 log::warn!("Could not start Fabric extraction worker: {error}");
                 false
@@ -319,18 +328,38 @@ impl TabCache {
     }
 
     pub fn draws(
-        &self,
+        &mut self,
         width: i32,
         height: i32,
         atlas: &HudAtlas,
     ) -> Option<(Arc<Vec<GuiDraw>>, Arc<[String]>)> {
         let cached = self.cached.as_ref()?;
-        (cached.key == (width, height, epoch(atlas)) && !cached.draws.is_empty()).then(|| {
-            (
-                Arc::clone(&cached.draws),
-                Arc::clone(&cached.skin_locations),
-            )
-        })
+        if !replay_allowed(
+            cached,
+            (width, height, epoch(atlas)),
+            self.presentation.opened_at(),
+            self.first_published,
+            Instant::now(),
+        ) {
+            return None;
+        }
+        if !self.first_published && !self.warm_presented {
+            self.warm_presented = true;
+            super::profile::count("tab_warm_reopens", 1);
+            if super::profile::enabled()
+                && let Some(opened) = self.presentation.opened_at()
+            {
+                eprintln!(
+                    "HFC tab warm replay: elapsed={:?} draws={}",
+                    opened.elapsed(),
+                    cached.draws.len()
+                );
+            }
+        }
+        Some((
+            Arc::clone(&cached.draws),
+            Arc::clone(&cached.skin_locations),
+        ))
     }
 
     pub fn replay_cached(&self, batch: &mut HudBatch, atlas: &HudAtlas) -> bool {
@@ -481,6 +510,23 @@ fn dynamic_component(value: &serde_json::Value) -> bool {
     }
 }
 
+fn replay_allowed(
+    cached: &Extracted,
+    key: Key,
+    opened: Option<Instant>,
+    fresh: bool,
+    now: Instant,
+) -> bool {
+    cached.key == key
+        && !cached.draws.is_empty()
+        && opened.is_some_and(|opened| {
+            fresh
+                || (now.saturating_duration_since(opened) < Duration::from_millis(750)
+                    && opened.saturating_duration_since(cached.completed)
+                        <= Duration::from_secs(30))
+        })
+}
+
 fn refresh_due(cached: Option<&Extracted>, key: Key, now: Instant) -> bool {
     cached.is_none_or(|cached| {
         cached.key != key
@@ -600,6 +646,58 @@ mod tests {
             key,
             now + Duration::from_millis(250)
         ));
+    }
+
+    #[test]
+    fn reopen_replays_only_recent_matching_draws_until_new_extraction() {
+        let now = Instant::now();
+        let key = (640, 360, 1);
+        let cached = Extracted {
+            key,
+            completed: now,
+            first_attempt: false,
+            draws: Arc::new(vec![GuiDraw::PlayerFace {
+                skin: "skins/one".into(),
+                fallback: "entity/player/wide/steve".into(),
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            }]),
+            skin_locations: Arc::from([]),
+        };
+        let reopened = now + Duration::from_secs(4);
+        assert!(!replay_allowed(&cached, key, None, false, reopened));
+        assert!(replay_allowed(
+            &cached,
+            key,
+            Some(reopened),
+            false,
+            reopened
+        ));
+        assert!(!replay_allowed(
+            &cached,
+            (640, 360, 2),
+            Some(reopened),
+            false,
+            reopened
+        ));
+        assert!(!replay_allowed(
+            &cached,
+            key,
+            Some(reopened),
+            false,
+            reopened + Duration::from_millis(750)
+        ));
+        assert!(replay_allowed(
+            &cached,
+            key,
+            Some(reopened),
+            true,
+            reopened + Duration::from_secs(1)
+        ));
+        let late = now + Duration::from_secs(31);
+        assert!(!replay_allowed(&cached, key, Some(late), false, late));
     }
 
     #[test]
