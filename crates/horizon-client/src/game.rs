@@ -5554,6 +5554,7 @@ impl Game<'_> {
         }
     }
     fn tick(&mut self) -> Result<()> {
+        let _profile = fabric_bridge::profile::span("game_tick");
         if self.agent.hold_server {
             return Ok(());
         }
@@ -9185,6 +9186,7 @@ impl Game<'_> {
         self.world.modified = modified;
     }
     fn render(&mut self) -> Result<bool> {
+        let _profile = fabric_bridge::profile::span("frame");
         if self.screenshot_sequence.is_some() {
             return self.render_sequence_frame();
         }

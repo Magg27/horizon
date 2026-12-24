@@ -100,13 +100,22 @@ pub(in super::super) fn replay_fabric_draws(
     draws: Vec<hfc_runtime::minecraft::GuiDraw>,
     game: Option<&Game<'_>>,
 ) {
+    replay_fabric_draws_ref(batch, atlas, &draws, game);
+}
+
+pub(in super::super) fn replay_fabric_draws_ref(
+    batch: &mut HudBatch,
+    atlas: &horizon_client::hud::HudAtlas,
+    draws: &[GuiDraw],
+    game: Option<&Game<'_>>,
+) {
     // Every caller replays through here, so the images the blits name (a mod's
     // icons and sprites) are in the atlas whichever screen opened them.
-    upload_fabric_textures(batch, atlas, &draws);
+    upload_fabric_textures(batch, atlas, draws);
     let mut scissors: Vec<(f32, f32, f32, f32)> = Vec::new();
     let mut clip_start = batch.vertices.len();
     for draw in draws {
-        match draw {
+        match *draw {
             hfc_runtime::minecraft::GuiDraw::Fill {
                 x1,
                 y1,
@@ -136,7 +145,7 @@ pub(in super::super) fn replay_fabric_draws(
                     batch.fill_gradient(atlas, (x, y, w, h), from, to);
                 }
             }
-            hfc_runtime::minecraft::GuiDraw::Text { text, x, y, color, component, matrix, subpixel, shadow } => {
+            hfc_runtime::minecraft::GuiDraw::Text { ref text, x, y, color, ref component, matrix, subpixel, shadow } => {
                 let (x, y) = (x as f32 + subpixel[0], y as f32 + subpixel[1]);
                 let start = batch.vertices.len();
                 if let Some(component) = component {
@@ -152,7 +161,7 @@ pub(in super::super) fn replay_fabric_draws(
                 }
             }
             hfc_runtime::minecraft::GuiDraw::Item {
-                item,
+                ref item,
                 x,
                 y,
                 size,
@@ -180,7 +189,7 @@ pub(in super::super) fn replay_fabric_draws(
                 }
             }
             hfc_runtime::minecraft::GuiDraw::Blit {
-                texture,
+                ref texture,
                 x,
                 y,
                 width,
@@ -224,7 +233,7 @@ pub(in super::super) fn replay_fabric_draws(
                         u32::MAX,
                     );
                 } else if let Ok(rects) = fabric_texture_rects().lock()
-                    && let Some(mut rect) = rects.get(&texture).copied()
+                    && let Some(mut rect) = rects.get(texture).copied()
                 {
                     // A mod's registered texture (its own icon, an image it
                     // read with `NativeImage.read` and registered through
@@ -425,14 +434,25 @@ impl Game<'_> {
     /// Run Fabric's client tick and follow the screen a mod installed. A screen
     /// opening over gameplay takes the same input as the host's own screens.
     pub(in super::super) fn fabric_screen_tick(&mut self) {
+        let _profile = super::profile::span("fabric_tick_main");
+        self.fabric_tab.poll();
         self.fabric_pending_ticks = self.fabric_pending_ticks.saturating_add(1);
+        let count = self.fabric_pending_ticks.min(4);
+        if self.fabric_tab.active() || self.fabric_pending_ticks > 1 {
+            if self.fabric_tab.run_ticks(count) {
+                self.fabric_pending_ticks -= count;
+            }
+        }
         let Ok(mut bridge) = get_fabric_bridge().try_lock() else {
+            super::profile::count("tick_mutex_busy", 1);
             return;
         };
-        let count = self.fabric_pending_ticks.min(4);
-        self.fabric_pending_ticks -= count;
-        for _ in 0..count {
-            bridge.client_tick();
+        if !self.fabric_tab.active() {
+            let count = self.fabric_pending_ticks.min(4);
+            self.fabric_pending_ticks -= count;
+            for _ in 0..count {
+                bridge.client_tick();
+            }
         }
         let messages = bridge.take_client_chat();
         let requests = bridge.take_host_requests();

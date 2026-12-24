@@ -829,6 +829,7 @@ impl Game<'_> {
     /// held. A local world shows it with a joined LAN guest or a `list`
     /// objective.
     pub(super) fn draw_tab_list(&mut self, batch: &mut HudBatch) {
+        let _profile = super::fabric_bridge::profile::span("tab_total");
         use horizon_client::tab_list::{self, TabInputs};
         // Player heads and the player list both draw from the same skin
         // slots: a new frame, with what the last one drew.
@@ -865,6 +866,25 @@ impl Game<'_> {
             self.publish_tab_object_skins();
             return;
         }
+        let (width, height) = (batch.width as i32, batch.height as i32);
+        if shown && !changed && fabric && !has_objective
+            && (self.fabric_pending_ticks != 0 || !self.fabric_tab.refresh_due(width, height, &self.gui.atlas))
+            && let Some(draws) = self.fabric_tab.draws(width, height, &self.gui.atlas)
+        {
+            self.update_remote_skins();
+            self.publish_tab_object_skins();
+            for draw in draws.iter() {
+                if let hfc_runtime::minecraft::GuiDraw::Blit { texture, .. } = draw
+                    && let Some(skin) = texture.strip_prefix("hfc:player_face/")
+                    && (skin.starts_with("skins/") || skin == "horizon/offline_skin")
+                {
+                    self.again_skin(skin);
+                }
+            }
+            self.replay_fabric_tab(batch, &draws);
+            return;
+        }
+        let player_snapshot = super::fabric_bridge::profile::span("tab_snapshot");
         let (mut players, online_mode, upside_down) = match self.remote_tab_players() {
             Some(remote) => remote,
             None => {
@@ -903,9 +923,11 @@ impl Game<'_> {
         for p in players.iter_mut().filter(|p| faces.contains(&p.uuid)) {
             p.skin = self.face_skin(p.uuid, &p.skin);
         }
+        drop(player_snapshot);
         if fabric && !has_objective {
             let (width, height) = (batch.width as i32, batch.height as i32);
             if self.fabric_pending_ticks == 0 && self.fabric_tab.refresh_due(width, height, &self.gui.atlas) {
+                let _profile = super::fabric_bridge::profile::span("tab_submit");
                 let frame = hfc_runtime::bridge::PlayerListFrame {
                     width,
                     height,
@@ -930,7 +952,7 @@ impl Game<'_> {
                 self.fabric_tab.submit(frame, &self.gui.atlas);
             }
             if let Some(draws) = self.fabric_tab.draws(width, height, &self.gui.atlas) {
-                super::fabric_bridge::replay_fabric_draws(batch, &self.gui.atlas, draws.to_vec(), Some(self));
+                self.replay_fabric_tab(batch, &draws);
                 return;
             }
         }
@@ -959,6 +981,18 @@ impl Game<'_> {
         let draws = self.tab_list.layout(&inputs, &self.gui.atlas.font);
         horizon_client::hud_layout::paint(batch, &self.gui.atlas, &draws);
     }
+    fn replay_fabric_tab(&mut self, batch: &mut HudBatch, draws: &[hfc_runtime::minecraft::GuiDraw]) {
+        let _profile = super::fabric_bridge::profile::span("tab_replay");
+        if !self.fabric_tab.replay_cached(batch, &self.gui.atlas) {
+            let start = batch.vertices.len();
+            let effects = (batch.blends.len(), batch.pictures.len(), batch.inline_profiles.len());
+            super::fabric_bridge::replay_fabric_draws_ref(batch, &self.gui.atlas, draws, Some(self));
+            if effects == (batch.blends.len(), batch.pictures.len(), batch.inline_profiles.len()) {
+                self.fabric_tab.remember_geometry(batch, &self.gui.atlas, draws, start);
+            }
+        }
+    }
+
 }
 
 fn tab_players_needed(shown: bool, changed: bool) -> bool {

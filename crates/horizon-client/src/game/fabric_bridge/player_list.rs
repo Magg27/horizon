@@ -1,6 +1,7 @@
 use super::started_fabric_bridge;
 use hfc_runtime::{bridge::PlayerListFrame, minecraft::GuiDraw, snapshot::SnapshotJob};
-use horizon_client::hud::HudAtlas;
+use horizon_client::hud::{HudAtlas, HudBatch, HudVertex, Rect};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 type Key = (i32, i32, u64);
@@ -8,7 +9,7 @@ type Key = (i32, i32, u64);
 struct Extracted {
     key: Key,
     completed: Instant,
-    draws: Vec<GuiDraw>,
+    draws: Arc<Vec<GuiDraw>>,
 }
 
 #[derive(Default)]
@@ -18,6 +19,7 @@ pub(in super::super) struct TabCache {
     visible: bool,
     hide_pending: bool,
     font_epoch: Option<u64>,
+    geometry: Option<Geometry>,
 }
 
 fn epoch(atlas: &HudAtlas) -> u64 {
@@ -27,7 +29,12 @@ fn epoch(atlas: &HudAtlas) -> u64 {
 impl TabCache {
     pub fn poll(&mut self) {
         match self.worker.poll() {
-            Some(Ok(Some(extracted))) if self.visible => self.cached = Some(extracted),
+            Some(Ok(Some(extracted))) if self.visible => {
+                if self.cached.as_ref().is_none_or(|old| old.key != extracted.key || old.draws != extracted.draws) {
+                    self.geometry = None;
+                }
+                self.cached = Some(extracted);
+            }
             Some(Err(_)) => log::warn!("Fabric player-list worker panicked"),
             _ => {}
         }
@@ -40,6 +47,7 @@ impl TabCache {
         if self.visible {
             self.visible = false;
             self.cached = None;
+            self.geometry = None;
             self.worker.invalidate();
             self.hide_pending = true;
         }
@@ -65,6 +73,32 @@ impl TabCache {
             Ok(false) => {}
             Err(error) => log::warn!("Could not start Fabric visibility worker: {error}"),
         }
+    }
+
+    pub fn active(&self) -> bool {
+        self.visible || self.worker.busy() || self.hide_pending
+    }
+
+    pub fn run_ticks(&mut self, count: usize) -> bool {
+        if count == 0 || self.worker.busy() || self.hide_pending {
+            return false;
+        }
+        let Some(bridge) = started_fabric_bridge() else { return false; };
+        self.worker.start(move || {
+            let wait = Instant::now();
+            if let Ok(mut bridge) = bridge.lock() {
+                let waited = wait.elapsed();
+                let start = Instant::now();
+                let before = bridge.interp.heap.object_count();
+                for _ in 0..count {
+                    bridge.client_tick();
+                }
+                if super::profile::enabled() && (start.elapsed() >= Duration::from_millis(10) || waited >= Duration::from_millis(10)) {
+                    eprintln!("HFC worker ticks: count={count} wait={waited:?} elapsed={:?} heap_before={before} heap_after={}", start.elapsed(), bridge.interp.heap.object_count());
+                }
+            }
+            None
+        }).unwrap_or(false)
     }
 
     pub fn reset(&mut self) {
@@ -94,7 +128,11 @@ impl TabCache {
         let key = (frame.width, frame.height, epoch(atlas));
         let font = (self.font_epoch != Some(key.2)).then(|| atlas.font.metrics_loader());
         match self.worker.start(move || {
+            let wait = Instant::now();
             let mut bridge = bridge.lock().ok()?;
+            let waited = wait.elapsed();
+            let start = Instant::now();
+            let before = bridge.interp.heap.object_count();
             if let Some(load_font) = font {
                 let font = load_font();
                 bridge.interp.heap.gui_font.set(key.2, move |component| {
@@ -111,10 +149,13 @@ impl TabCache {
                     Vec::new()
                 }
             };
+            if super::profile::enabled() {
+                eprintln!("HFC worker extract: wait={waited:?} elapsed={:?} heap_before={before} heap_after={}", start.elapsed(), bridge.interp.heap.object_count());
+            }
             Some(Extracted {
                 key,
                 completed: Instant::now(),
-                draws,
+                draws: Arc::new(draws),
             })
         }) {
             Ok(true) => {
@@ -126,10 +167,118 @@ impl TabCache {
         }
     }
 
-    pub fn draws(&self, width: i32, height: i32, atlas: &HudAtlas) -> Option<&[GuiDraw]> {
+    pub fn draws(&self, width: i32, height: i32, atlas: &HudAtlas) -> Option<Arc<Vec<GuiDraw>>> {
         let cached = self.cached.as_ref()?;
         (cached.key == (width, height, epoch(atlas)) && !cached.draws.is_empty())
-            .then_some(cached.draws.as_slice())
+            .then(|| Arc::clone(&cached.draws))
+    }
+
+    pub fn replay_cached(&self, batch: &mut HudBatch, atlas: &HudAtlas) -> bool {
+        let Some(geometry) = &self.geometry else { return false; };
+        if geometry.key != geometry_key(batch, atlas)
+            || geometry.faces.iter().any(|(skin, rect)| atlas.sprites.get(skin).map(rect_key) != *rect)
+        {
+            return false;
+        }
+        batch.vertices.extend_from_slice(&geometry.vertices);
+        super::profile::count("geometry_hits", 1);
+        true
+    }
+
+    pub fn remember_geometry(&mut self, batch: &HudBatch, atlas: &HudAtlas, draws: &[GuiDraw], start: usize) {
+        self.geometry = None;
+        let mut faces: Vec<(String, Option<RectKey>)> = Vec::new();
+        for draw in draws {
+            match draw {
+                GuiDraw::Item { .. } => return,
+                GuiDraw::Text { text, component, .. } => {
+                    if dynamic_text(text) || component.as_ref().is_some_and(dynamic_component) { return; }
+                    if let Some(component) = component {
+                        inline_atlas_dependencies(component, atlas, &mut faces);
+                    }
+                }
+                GuiDraw::Blit { texture, .. } => {
+                    if let Some(skin) = texture.strip_prefix("hfc:player_face/") {
+                        if !faces.iter().any(|(key, _)| key == skin) {
+                            faces.push((skin.to_owned(), atlas.sprites.get(skin).map(rect_key)));
+                        }
+                    } else {
+                        let name = texture.strip_prefix("minecraft:").unwrap_or(texture);
+                        let key = if atlas.sprites.contains_key(name) {
+                            name.to_owned()
+                        } else {
+                            format!("gui/sprites/{name}")
+                        };
+                        let Some(rect) = atlas.sprites.get(&key) else { return; };
+                        if !faces.iter().any(|(old, _)| old == &key) {
+                            faces.push((key, Some(rect_key(rect))));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.geometry = Some(Geometry {
+            key: geometry_key(batch, atlas),
+            faces,
+            vertices: batch.vertices[start..].to_vec(),
+        });
+        super::profile::count("geometry_builds", 1);
+    }
+
+}
+
+type GeometryKey = (u64, u64, u64, u32, u32, u32);
+type RectKey = (u32, u32, u32, u32, u32, u32);
+
+struct Geometry {
+    key: GeometryKey,
+    faces: Vec<(String, Option<RectKey>)>,
+    vertices: Vec<HudVertex>,
+}
+
+fn rect_key(r: &Rect) -> RectKey {
+    (r.u0.to_bits(), r.v0.to_bits(), r.u1.to_bits(), r.v1.to_bits(), r.w, r.h)
+}
+
+fn inline_atlas_dependencies(value: &serde_json::Value, atlas: &HudAtlas, keys: &mut Vec<(String, Option<RectKey>)>) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for v in items { inline_atlas_dependencies(v, atlas, keys); }
+        }
+        serde_json::Value::Object(fields) => {
+            if fields.get("object").and_then(|v| v.as_str()) == Some("atlas")
+                && let Some(sprite) = fields.get("sprite").and_then(|v| v.as_str())
+            {
+                let key = sprite.strip_prefix("minecraft:").unwrap_or(sprite);
+                if !keys.iter().any(|(old, _)| old == key) {
+                    keys.push((key.to_owned(), atlas.sprites.get(key).map(rect_key)));
+                }
+            }
+            for v in fields.values() { inline_atlas_dependencies(v, atlas, keys); }
+        }
+        _ => {}
+    }
+}
+
+fn geometry_key(batch: &HudBatch, atlas: &HudAtlas) -> GeometryKey {
+    (atlas.revision, atlas.font.epoch(), atlas.object_skins_revision, batch.scale.to_bits(), batch.width.to_bits(), batch.height.to_bits())
+}
+
+fn dynamic_text(text: &str) -> bool {
+    text.contains("§k") || text.contains("§K")
+}
+
+fn dynamic_component(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => dynamic_text(s),
+        serde_json::Value::Array(items) => items.iter().any(dynamic_component),
+        serde_json::Value::Object(fields) => {
+            fields.get("obfuscated").is_some_and(|v| v.as_bool() != Some(false))
+                || fields.get("object").is_some_and(|v| v.as_str() == Some("player"))
+                || fields.values().any(dynamic_component)
+        }
+        _ => false,
     }
 }
 
@@ -145,13 +294,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn geometry_never_freezes_dynamic_text() {
+        assert!(dynamic_text("hello §Kworld"));
+        assert!(dynamic_component(&serde_json::json!({"extra":[{"text":"x","obfuscated":true}]})));
+        assert!(dynamic_component(&serde_json::json!({"object":"player","player":"Name"})));
+        assert!(!dynamic_component(&serde_json::json!({"text":"x","bold":true,"extra":[{"object":"atlas","sprite":"minecraft:icon/link"}]})));
+    }
+
+    #[test]
+    fn geometry_detects_relocated_skin_slots() {
+        let rect = Rect { u0: 0.1, v0: 0.2, u1: 0.3, v1: 0.4, w: 64, h: 64 };
+        let moved = Rect { u0: 0.2, ..rect };
+        assert_ne!(rect_key(&rect), rect_key(&moved));
+    }
+
+    #[test]
     fn refreshes_held_overlay_and_invalidates_dimensions_and_font() {
         let now = Instant::now();
         let key = (640, 360, 1);
         let cached = Extracted {
             key,
             completed: now,
-            draws: Vec::new(),
+            draws: Arc::new(Vec::new()),
         };
         assert!(refresh_due(None, key, now));
         assert!(!refresh_due(

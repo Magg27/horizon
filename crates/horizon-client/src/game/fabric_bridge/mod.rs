@@ -18,6 +18,7 @@ use std::sync::{Mutex, OnceLock};
 mod block_entity_nbt;
 mod content;
 mod gui;
+pub(super) use gui::replay_fabric_draws_ref;
 mod keys;
 mod menu;
 mod textures;
@@ -53,6 +54,7 @@ pub(super) fn set_fabric_resources(dir: PathBuf) {
 }
 
 static BRIDGE: OnceLock<Mutex<hfc_runtime::bridge::FabricBridge>> = OnceLock::new();
+static ENTITY_BLOCKS: OnceLock<BTreeSet<String>> = OnceLock::new();
 
 /// The bridge if something already started it. A world hook that runs for
 /// every block placed asks this, so a game without Fabric mods never pays for
@@ -121,6 +123,7 @@ fn get_fabric_bridge() -> &'static Mutex<hfc_runtime::bridge::FabricBridge> {
             log::warn!("Failed to initialize FabricBridge: {e}");
         }
         bridge.server_starting();
+        let _ = ENTITY_BLOCKS.set(bridge.registered_blocks().into_iter().filter(|block| block.has_block_entity).map(|block| block.id).collect());
         let report = bridge.class_closure();
         log::info!(
             "Fabric class closure: {} resolved, {} missing",
@@ -168,6 +171,7 @@ pub(super) use gui::host_component;
 pub(super) use player_list::TabCache;
 
 mod player_list;
+pub(super) mod profile;
 
 /// Initialize the Fabric bridge early during client startup.
 pub(super) fn init_fabric_bridge() {
@@ -704,13 +708,7 @@ impl Game<'_> {
     /// block entity: the host gives such a block a `ModBlockEntity` of its own
     /// id, which saves the runtime's tree under `HorizonFabric`.
     pub(super) fn fabric_has_block_entity(&self, name: &str) -> bool {
-        let Some(bridge) = started_fabric_bridge() else {
-            return false;
-        };
-        let Ok(bridge) = bridge.lock() else {
-            return false;
-        };
-        bridge.block_entity_declared(name)
+        ENTITY_BLOCKS.get().is_some_and(|blocks| blocks.contains(name))
     }
 
     /// Make the block entity a Fabric block's own code expects at `pos`: the
@@ -788,6 +786,10 @@ impl Game<'_> {
         if self.serving.is_none() && self.options.dedicated.is_none() {
             return;
         }
+        if ENTITY_BLOCKS.get().is_some_and(BTreeSet::is_empty) {
+            return;
+        }
+        let _profile = profile::span("block_entity_tick");
         let Some(bridge) = started_fabric_bridge() else {
             return;
         };
@@ -877,7 +879,7 @@ impl Game<'_> {
     }
 
     pub(super) fn fabric_tooltip(&self, stack: &ItemStack, lines: &mut Vec<(Text, u32)>) {
-        let Ok(mut bridge) = get_fabric_bridge().lock() else {
+        let Ok(mut bridge) = get_fabric_bridge().try_lock() else {
             return;
         };
         let mut raw_lines: Vec<(String, u32)> =
@@ -903,7 +905,7 @@ impl Game<'_> {
         border_top: &mut u32,
         border_bottom: &mut u32,
     ) {
-        let Ok(mut bridge) = get_fabric_bridge().lock() else {
+        let Ok(mut bridge) = get_fabric_bridge().try_lock() else {
             return;
         };
         let rarity = stack.map(|stack| self.stack_rarity(stack));
@@ -933,7 +935,7 @@ impl Game<'_> {
         screen_width: i32,
         screen_height: i32,
     ) -> Option<hfc_runtime::bridge::TooltipRender> {
-        let Ok(mut bridge) = get_fabric_bridge().lock() else {
+        let Ok(mut bridge) = get_fabric_bridge().try_lock() else {
             return None;
         };
         let rarity = self.stack_rarity(stack);
@@ -968,7 +970,7 @@ impl Game<'_> {
         screen_width: i32,
         screen_height: i32,
     ) -> Vec<hfc_runtime::minecraft::GuiDraw> {
-        let Ok(mut bridge) = get_fabric_bridge().lock() else {
+        let Ok(mut bridge) = get_fabric_bridge().try_lock() else {
             return Vec::new();
         };
         let rarity = self.stack_rarity(stack);
