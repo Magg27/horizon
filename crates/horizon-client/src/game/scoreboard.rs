@@ -845,8 +845,9 @@ impl Game<'_> {
             |r| r.listed_player_count(),
         );
         let has_objective = self.score.board.display_objective(sb::SLOT_LIST).is_some();
-        let fabric = key && std::env::var("HFC_PLAYER_LIST").as_deref() == Ok("1");
-        let solo = fabric && std::env::var("HFC_SOLO_TAB").as_deref() == Ok("1");
+        let fabric_enabled = key && std::env::var("HFC_PLAYER_LIST").as_deref() == Ok("1");
+        let solo = fabric_enabled && std::env::var("HFC_SOLO_TAB").as_deref() == Ok("1");
+        let fabric = fabric_enabled && super::fabric_bridge::fabric_player_list_hook();
         let shown = tab_list::visible(
             // `Hud.extractRenderState` draws the list inside `if (!isHidden)`.
             !self.ui.hide_gui,
@@ -874,13 +875,19 @@ impl Game<'_> {
             && fabric
             && !has_objective
             && !self.fabric_tab.refresh_due(width, height, &self.gui.atlas)
-            && let Some((draws, skins)) = self.fabric_tab.draws(width, height, &self.gui.atlas)
         {
-            self.update_remote_skins();
-            self.publish_tab_object_skins();
-            self.retain_fabric_tab_skins(&skins);
-            self.replay_fabric_tab(batch, &draws);
-            return;
+            if let Some((draws, skins)) = self.fabric_tab.draws(width, height, &self.gui.atlas) {
+                self.update_remote_skins();
+                self.publish_tab_object_skins();
+                self.retain_fabric_tab_skins(&skins);
+                self.replay_fabric_tab(batch, &draws);
+                return;
+            }
+            if self.fabric_tab.defer_native() {
+                self.update_remote_skins();
+                self.publish_tab_object_skins();
+                return;
+            }
         }
         let player_snapshot = super::fabric_bridge::profile::span("tab_snapshot");
         let (mut players, online_mode, upside_down) = match self.remote_tab_players() {
@@ -973,6 +980,9 @@ impl Game<'_> {
             if let Some((draws, skins)) = self.fabric_tab.draws(width, height, &self.gui.atlas) {
                 self.retain_fabric_tab_skins(&skins);
                 self.replay_fabric_tab(batch, &draws);
+                return;
+            }
+            if self.fabric_tab.defer_native() {
                 return;
             }
         }

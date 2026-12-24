@@ -1,3 +1,4 @@
+use super::presentation::FirstPresentation;
 use super::started_fabric_bridge;
 use hfc_runtime::{bridge::PlayerListFrame, minecraft::GuiDraw, snapshot::SnapshotJob};
 use horizon_client::hud::{HudAtlas, HudBatch, HudVertex, Rect};
@@ -22,7 +23,7 @@ pub(in super::super) struct TabCache {
     visible: bool,
     hide_pending: bool,
     font_epoch: Option<u64>,
-    opened_at: Option<Instant>,
+    presentation: FirstPresentation,
     first_published: bool,
     geometry: Option<Geometry>,
 }
@@ -35,12 +36,13 @@ impl TabCache {
     pub fn poll(&mut self) {
         match self.worker.poll() {
             Some(Ok(Some(extracted))) if self.visible => {
+                self.presentation.resolve();
                 if extracted.draws.is_empty() {
                     super::profile::count("tab_empty_results", 1);
                 } else if !self.first_published {
                     self.first_published = true;
                     if super::profile::enabled()
-                        && let Some(opened) = self.opened_at
+                        && let Some(opened) = self.presentation.opened_at()
                     {
                         eprintln!(
                             "HFC tab first accepted: elapsed={:?} draws={}",
@@ -58,7 +60,10 @@ impl TabCache {
                 }
                 self.cached = Some(extracted);
             }
-            Some(Err(_)) => log::warn!("Fabric player-list worker panicked"),
+            Some(Err(_)) => {
+                self.presentation.resolve();
+                log::warn!("Fabric player-list worker panicked");
+            }
             _ => {}
         }
         if self.hide_pending && !self.worker.busy() {
@@ -67,11 +72,23 @@ impl TabCache {
     }
 
     pub fn open(&mut self) {
-        self.opened_at.get_or_insert_with(Instant::now);
+        self.presentation.open(Instant::now());
+    }
+
+    pub fn defer_native(&self) -> bool {
+        if self
+            .presentation
+            .defer_native(Instant::now(), self.worker.busy() || self.hide_pending)
+        {
+            super::profile::count("tab_native_deferred", 1);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn hide(&mut self) {
-        self.opened_at = None;
+        self.presentation.hide();
         self.first_published = false;
         if self.visible {
             self.visible = false;
@@ -157,6 +174,7 @@ impl TabCache {
         pending_ticks: usize,
     ) -> bool {
         let Some(bridge) = started_fabric_bridge() else {
+            self.presentation.resolve();
             return false;
         };
         let key = (frame.width, frame.height, epoch(atlas));
@@ -164,7 +182,19 @@ impl TabCache {
         let first_attempt = self.cached.is_none();
         match self.worker.start(move || {
             let wait = Instant::now();
-            let mut bridge = bridge.lock().ok()?;
+            let mut bridge = match bridge.lock() {
+                Ok(bridge) => bridge,
+                Err(_) => {
+                    log::warn!("Fabric player-list bridge mutex poisoned");
+                    return Some(Extracted {
+                        key,
+                        completed: Instant::now(),
+                        first_attempt,
+                        draws: Arc::new(Vec::new()),
+                        skin_locations: Arc::from([]),
+                    });
+                }
+            };
             let waited = wait.elapsed();
             let start = Instant::now();
             let before = bridge.interp.heap.object_count();
@@ -205,6 +235,7 @@ impl TabCache {
             }
             Ok(false) => false,
             Err(error) => {
+                self.presentation.resolve();
                 log::warn!("Could not start Fabric extraction worker: {error}");
                 false
             }

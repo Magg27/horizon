@@ -54,6 +54,7 @@ pub(super) fn set_fabric_resources(dir: PathBuf) {
 }
 
 static BRIDGE: OnceLock<Mutex<hfc_runtime::bridge::FabricBridge>> = OnceLock::new();
+static PLAYER_LIST_HOOK: OnceLock<bool> = OnceLock::new();
 static ENTITY_BLOCKS: OnceLock<BTreeSet<String>> = OnceLock::new();
 
 /// The bridge if something already started it. A world hook that runs for
@@ -61,6 +62,10 @@ static ENTITY_BLOCKS: OnceLock<BTreeSet<String>> = OnceLock::new();
 /// starting the runtime on a placement.
 fn started_fabric_bridge() -> Option<&'static Mutex<hfc_runtime::bridge::FabricBridge>> {
     BRIDGE.get()
+}
+
+pub(super) fn fabric_player_list_hook() -> bool {
+    started_fabric_bridge().is_some() && PLAYER_LIST_HOOK.get().copied().unwrap_or(false)
 }
 
 fn get_fabric_bridge() -> &'static Mutex<hfc_runtime::bridge::FabricBridge> {
@@ -136,6 +141,7 @@ fn get_fabric_bridge() -> &'static Mutex<hfc_runtime::bridge::FabricBridge> {
         *switched_off_mods()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = switched_off;
+        let _ = PLAYER_LIST_HOOK.set(bridge.has_player_list_hook());
         Mutex::new(bridge)
     })
 }
@@ -171,6 +177,7 @@ pub(super) use gui::host_component;
 pub(super) use player_list::TabCache;
 
 mod player_list;
+mod presentation;
 pub(super) mod profile;
 
 /// Initialize the Fabric bridge early during client startup.
