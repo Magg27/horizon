@@ -391,12 +391,26 @@ pub(in super::super) fn fabric_screen_open() -> bool {
 }
 
 /// The open Fabric screen's display list, for a host menu that draws it.
-pub(in super::super) fn fabric_screen_draws(width: i32, height: i32, atlas: &horizon_client::hud::HudAtlas) -> Vec<GuiDraw> {
+pub(in super::super) fn fabric_screen_draws(
+    width: i32,
+    height: i32,
+    scale: i32,
+    requested_scale: i32,
+    atlas: &horizon_client::hud::HudAtlas,
+) -> Vec<GuiDraw> {
     match get_fabric_bridge().lock() {
         Ok(mut bridge) => {
+            if let Err(error) = bridge.sync_gui_dimensions(width, height, scale, requested_scale) {
+                log::warn!("Fabric GUI dimensions failed: {error}");
+                return Vec::new();
+            }
             sync_gui_font(&mut bridge, atlas);
-            bridge.render_screen(width, height, 0.0).ok().flatten().unwrap_or_default()
-        },
+            bridge
+                .render_screen(width, height, 0.0)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        }
         Err(_) => Vec::new(),
     }
 }
@@ -477,6 +491,16 @@ impl Game<'_> {
     pub(in super::super) fn fabric_screen_tick(&mut self) {
         let _profile = super::profile::span("fabric_tick_main");
         self.fabric_tab.poll();
+        if self.fabric_tab.client_sync_due()
+            && super::started_fabric_bridge().is_some_and(|bridge| {
+                bridge
+                    .try_lock()
+                    .is_ok_and(|bridge| !bridge.loaded_mods().is_empty())
+            })
+            && let Some(frame) = self.fabric_client_frame(0, 0)
+        {
+            self.fabric_tab.sync_client_frame(frame);
+        }
         self.fabric_pending_ticks = self.fabric_pending_ticks.saturating_add(1);
         let count = self.fabric_pending_ticks.min(4);
         if self.fabric_tab.active() || self.fabric_pending_ticks > 1 {
@@ -675,11 +699,25 @@ impl Game<'_> {
         apply_fabric_host_requests(&mut self.clipboard);
         let draws = match get_fabric_bridge().lock() {
             Ok(mut bridge) => {
+                if let Err(error) = bridge.sync_gui_dimensions(
+                    batch.width as i32,
+                    batch.height as i32,
+                    batch.scale as i32,
+                    self.settings.gui_scale as i32,
+                ) {
+                    log::warn!("Fabric GUI dimensions failed: {error}");
+                    return;
+                }
                 sync_gui_font(&mut bridge, &self.gui.atlas);
-                bridge.render_screen(batch.width as i32, batch.height as i32, 0.0).ok().flatten().unwrap_or_default()
-            },
+                bridge
+                    .render_screen(batch.width as i32, batch.height as i32, 0.0)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            }
             Err(_) => return,
         };
+        self.retain_fabric_tab_skins(&super::player_list::face_skin_locations(&draws));
         replay_fabric_draws(batch, &self.gui.atlas, draws, Some(self));
     }
 }

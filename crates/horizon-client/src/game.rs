@@ -5966,8 +5966,13 @@ impl Game<'_> {
                     self.title_fabric = false;
                 } else {
                     fabric_bridge::apply_fabric_host_requests(&mut self.clipboard);
-                    let draws =
-                        fabric_bridge::fabric_screen_draws(batch.width as i32, batch.height as i32, &self.gui.atlas);
+                    let draws = fabric_bridge::fabric_screen_draws(
+                        batch.width as i32,
+                        batch.height as i32,
+                        batch.scale as i32,
+                        self.settings.gui_scale as i32,
+                        &self.gui.atlas,
+                    );
                     fabric_bridge::replay_fabric_draws(
                         &mut batch,
                         &self.gui.atlas,

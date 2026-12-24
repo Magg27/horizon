@@ -28,6 +28,7 @@ pub(in super::super) struct TabCache {
     warm_presented: bool,
     geometry: Option<Geometry>,
     names: NameCache,
+    last_client_sync: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -239,6 +240,33 @@ impl TabCache {
         }
     }
 
+    pub fn client_sync_due(&self) -> bool {
+        !self.visible
+            && !self.worker.busy()
+            && !self.hide_pending
+            && self
+                .last_client_sync
+                .is_none_or(|last| last.elapsed() >= Duration::from_millis(250))
+    }
+
+    pub fn sync_client_frame(&mut self, frame: PlayerListFrame) {
+        let Some(bridge) = started_fabric_bridge() else {
+            return;
+        };
+        match self.worker.start(move || {
+            if let Ok(mut bridge) = bridge.lock()
+                && let Err(error) = bridge.sync_client_player_list(&frame)
+            {
+                log::warn!("Fabric client state synchronization failed: {error}");
+            }
+            None
+        }) {
+            Ok(true) => self.last_client_sync = Some(Instant::now()),
+            Ok(false) => {}
+            Err(error) => log::warn!("Could not start Fabric client state worker: {error}"),
+        }
+    }
+
     pub fn refresh_due(&self, width: i32, height: i32, atlas: &HudAtlas) -> bool {
         !self.worker.busy()
             && !self.hide_pending
@@ -254,6 +282,8 @@ impl TabCache {
         &mut self,
         frame: PlayerListFrame,
         atlas: &HudAtlas,
+        scale: i32,
+        requested_scale: i32,
         pending_ticks: usize,
     ) -> bool {
         let Some(bridge) = started_fabric_bridge() else {
@@ -293,7 +323,7 @@ impl TabCache {
                     font.width_text(&text) as i32
                 });
             }
-            let draws = match bridge.render_player_list(&frame) {
+            let draws = match bridge.sync_gui_dimensions(frame.width, frame.height, scale, requested_scale).and_then(|()| bridge.render_player_list(&frame)) {
                 Ok(draws) => draws.unwrap_or_default(),
                 Err(error) => {
                     log::warn!("Fabric player list callback failed: {error}");
@@ -313,6 +343,7 @@ impl TabCache {
         }) {
             Ok(true) => {
                 self.visible = true;
+                self.last_client_sync = Some(Instant::now());
                 self.font_epoch = Some(key.2);
                 true
             }
@@ -478,7 +509,7 @@ fn geometry_key(batch: &HudBatch, atlas: &HudAtlas) -> GeometryKey {
     )
 }
 
-fn face_skin_locations(draws: &[GuiDraw]) -> Arc<[String]> {
+pub(super) fn face_skin_locations(draws: &[GuiDraw]) -> Arc<[String]> {
     let mut seen = HashSet::new();
     draws
         .iter()

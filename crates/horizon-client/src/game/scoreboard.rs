@@ -837,6 +837,85 @@ impl Game<'_> {
         }
         self.cosmetics_frame();
     }
+    pub(super) fn fabric_client_frame(
+        &mut self,
+        width: i32,
+        height: i32,
+    ) -> Option<hfc_runtime::bridge::PlayerListFrame> {
+        if self.remote.is_none() && !self.has_singleplayer_server() {
+            return None;
+        }
+        let (players, online_mode, _) = self.current_tab_players();
+        Some(self.fabric_player_frame(width, height, &players, online_mode))
+    }
+
+    fn current_tab_players(&mut self) -> (Vec<TabPlayer>, bool, Vec<u128>) {
+        match self.remote_tab_players() {
+            Some(remote) => remote,
+            None => {
+                let uuid = self.level.player_uuid.map_or(0, |u| {
+                    u.iter()
+                        .fold(0u128, |a, &w| (a << 32) | u128::from(w as u32))
+                });
+                let mut me = TabPlayer::new(uuid, PLAYER_NAME);
+                me.game_mode = self.mode_id();
+                me.skin = "entity/player/wide/steve".into();
+                let guests = self.lan.as_ref().map_or(&[][..], |h| &h.hub.guests);
+                let players = local_tab_players(me, guests);
+                let upside_down = players
+                    .iter()
+                    .filter(|p| p.name == "Dinnerbone" || p.name == "Grumm")
+                    .map(|p| p.uuid)
+                    .collect();
+                (players, true, upside_down)
+            }
+        }
+    }
+
+    fn fabric_player_frame(
+        &mut self,
+        width: i32,
+        height: i32,
+        players: &[TabPlayer],
+        online_mode: bool,
+    ) -> hfc_runtime::bridge::PlayerListFrame {
+        self.fabric_tab.retain_names(players);
+        hfc_runtime::bridge::PlayerListFrame {
+            width,
+            height,
+            online: online_mode,
+            header: self
+                .tab_list
+                .header
+                .as_ref()
+                .map(super::fabric_bridge::host_component),
+            footer: self
+                .tab_list
+                .footer
+                .as_ref()
+                .map(super::fabric_bridge::host_component),
+            players: horizon_client::tab_list::ordered_players(players, &self.score.board)
+                .into_iter()
+                .map(|p| hfc_runtime::bridge::ListedPlayer {
+                    uuid: p.uuid,
+                    name: p.name.clone(),
+                    latency: p.latency,
+                    game_mode: p.game_mode,
+                    list_order: p.list_order,
+                    team: self
+                        .score
+                        .board
+                        .players_team(&p.name)
+                        .map(|t| t.name.clone()),
+                    show_hat: p.show_hat,
+                    skin: p.skin.clone(),
+                    fallback_skin: horizon_client::tab_list::default_skin(p.uuid).to_owned(),
+                    display: Some(self.fabric_tab.name_component(p, &self.score.board)),
+                })
+                .collect(),
+        }
+    }
+
     /// `Hud.extractTabList`: the player list while the player-list key is
     /// held. A local world shows it with a joined LAN guest or a `list`
     /// objective.
@@ -902,27 +981,7 @@ impl Game<'_> {
             }
         }
         let player_snapshot = super::fabric_bridge::profile::span("tab_snapshot");
-        let (mut players, online_mode, upside_down) = match self.remote_tab_players() {
-            Some(remote) => remote,
-            None => {
-                // The integrated server: the local player, online mode, no ping.
-                let uuid = self.level.player_uuid.map_or(0, |u| {
-                    u.iter()
-                        .fold(0u128, |a, &w| (a << 32) | u128::from(w as u32))
-                });
-                let mut me = TabPlayer::new(uuid, PLAYER_NAME);
-                me.game_mode = self.mode_id();
-                me.skin = "entity/player/wide/steve".into();
-                let guests = self.lan.as_ref().map_or(&[][..], |h| &h.hub.guests);
-                let players = local_tab_players(me, guests);
-                let upside_down = players
-                    .iter()
-                    .filter(|p| p.name == "Dinnerbone" || p.name == "Grumm")
-                    .map(|p| p.uuid)
-                    .collect();
-                (players, true, upside_down)
-            }
-        };
+        let (mut players, online_mode, upside_down) = self.current_tab_players();
         if changed {
             // PlayerTabOverlay.setVisible: the names, said as the list comes up.
             self.say_system_now(&tab_list::narration(&players, &self.score.board));
@@ -935,43 +994,15 @@ impl Game<'_> {
             let (width, height) = (batch.width as i32, batch.height as i32);
             if self.fabric_tab.refresh_due(width, height, &self.gui.atlas) {
                 let _profile = super::fabric_bridge::profile::span("tab_submit");
-                self.fabric_tab.retain_names(&players);
-                let frame = hfc_runtime::bridge::PlayerListFrame {
-                    width,
-                    height,
-                    online: online_mode,
-                    header: self
-                        .tab_list
-                        .header
-                        .as_ref()
-                        .map(super::fabric_bridge::host_component),
-                    footer: self
-                        .tab_list
-                        .footer
-                        .as_ref()
-                        .map(super::fabric_bridge::host_component),
-                    players: tab_list::ordered_players(&players, &self.score.board)
-                        .into_iter()
-                        .map(|p| hfc_runtime::bridge::ListedPlayer {
-                            uuid: p.uuid,
-                            name: p.name.clone(),
-                            latency: p.latency,
-                            game_mode: p.game_mode,
-                            list_order: p.list_order,
-                            team: self
-                                .score
-                                .board
-                                .players_team(&p.name)
-                                .map(|t| t.name.clone()),
-                            show_hat: p.show_hat,
-                            skin: p.skin.clone(),
-                            fallback_skin: tab_list::default_skin(p.uuid).to_owned(),
-                            display: Some(self.fabric_tab.name_component(p, &self.score.board)),
-                        })
-                        .collect(),
-                };
+                let frame = self.fabric_player_frame(width, height, &players, online_mode);
                 let ticks = self.fabric_pending_ticks.min(4);
-                if self.fabric_tab.submit(frame, &self.gui.atlas, ticks) {
+                if self.fabric_tab.submit(
+                    frame,
+                    &self.gui.atlas,
+                    batch.scale as i32,
+                    self.settings.gui_scale as i32,
+                    ticks,
+                ) {
                     self.fabric_pending_ticks -= ticks;
                 }
             }
@@ -1018,7 +1049,7 @@ impl Game<'_> {
         let draws = self.tab_list.layout(&inputs, &self.gui.atlas.font);
         horizon_client::hud_layout::paint(batch, &self.gui.atlas, &draws);
     }
-    fn retain_fabric_tab_skins(&mut self, locations: &std::sync::Arc<[String]>) {
+    pub(super) fn retain_fabric_tab_skins(&mut self, locations: &std::sync::Arc<[String]>) {
         let _profile = super::fabric_bridge::profile::span("tab_skin_residency");
         self.fabric_faces_drawn = Some(std::sync::Arc::clone(locations));
         if same_face_list(Some(locations), self.fabric_faces_ready.as_ref()) {
