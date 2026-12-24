@@ -26,6 +26,69 @@ pub(in super::super) struct TabCache {
     presentation: FirstPresentation,
     first_published: bool,
     geometry: Option<Geometry>,
+    names: NameCache,
+}
+
+#[derive(Default)]
+struct NameCache {
+    entries: HashMap<u128, NameEntry>,
+}
+
+struct NameEntry {
+    name: String,
+    spectator: bool,
+    display: Option<serde_json::Value>,
+    team: Option<(Option<String>, serde_json::Value, serde_json::Value)>,
+    language: u64,
+    value: serde_json::Value,
+}
+
+impl NameCache {
+    fn component(
+        &mut self,
+        player: &horizon_client::tab_list::TabPlayer,
+        board: &horizon_client::scoreboard::Scoreboard,
+    ) -> serde_json::Value {
+        let team = player
+            .display_name
+            .is_none()
+            .then(|| board.players_team(&player.name))
+            .flatten();
+        let spectator = player.game_mode == horizon_client::tab_list::SPECTATOR;
+        let language = horizon_client::lang::generation();
+        if let Some(old) = self.entries.get(&player.uuid)
+            && old.name == player.name
+            && old.spectator == spectator
+            && old.display == player.display_name
+            && old.language == language
+            && match (&old.team, team) {
+                (None, None) => true,
+                (Some((color, prefix, suffix)), Some(team)) => {
+                    *color == team.color && *prefix == team.prefix && *suffix == team.suffix
+                }
+                _ => false,
+            }
+        {
+            super::profile::count("tab_name_cache_hits", 1);
+            return old.value.clone();
+        }
+        let value =
+            super::host_component(&horizon_client::tab_list::name_for_display(player, board));
+        self.entries.insert(
+            player.uuid,
+            NameEntry {
+                name: player.name.clone(),
+                spectator,
+                display: player.display_name.clone(),
+                team: team
+                    .map(|team| (team.color.clone(), team.prefix.clone(), team.suffix.clone())),
+                language,
+                value: value.clone(),
+            },
+        );
+        super::profile::count("tab_name_cache_misses", 1);
+        value
+    }
 }
 
 fn epoch(atlas: &HudAtlas) -> u64 {
@@ -33,6 +96,19 @@ fn epoch(atlas: &HudAtlas) -> u64 {
 }
 
 impl TabCache {
+    pub fn retain_names(&mut self, players: &[horizon_client::tab_list::TabPlayer]) {
+        let ids: HashSet<_> = players.iter().map(|player| player.uuid).collect();
+        self.names.entries.retain(|uuid, _| ids.contains(uuid));
+    }
+
+    pub fn name_component(
+        &mut self,
+        player: &horizon_client::tab_list::TabPlayer,
+        board: &horizon_client::scoreboard::Scoreboard,
+    ) -> serde_json::Value {
+        self.names.component(player, board)
+    }
+
     pub fn poll(&mut self) {
         match self.worker.poll() {
             Some(Ok(Some(extracted))) if self.visible => {
@@ -286,24 +362,30 @@ impl TabCache {
                         inline_atlas_dependencies(component, atlas, &mut faces);
                     }
                 }
+                GuiDraw::PlayerFace { skin, fallback, .. } => {
+                    let packed = horizon_client::skins::packed_face_key(skin);
+                    for key in [
+                        packed.as_str(),
+                        skin.strip_prefix("minecraft:").unwrap_or(skin),
+                        fallback.strip_prefix("minecraft:").unwrap_or(fallback),
+                    ] {
+                        if !faces.contains_key(key) {
+                            faces.insert(key.to_owned(), atlas.sprites.get(key).map(rect_key));
+                        }
+                    }
+                }
                 GuiDraw::Blit { texture, .. } => {
-                    if let Some(skin) = texture.strip_prefix("hfc:player_face/") {
-                        if !faces.contains_key(skin) {
-                            faces.insert(skin.to_owned(), atlas.sprites.get(skin).map(rect_key));
-                        }
+                    let name = texture.strip_prefix("minecraft:").unwrap_or(texture);
+                    let key = if atlas.sprites.contains_key(name) {
+                        name.to_owned()
                     } else {
-                        let name = texture.strip_prefix("minecraft:").unwrap_or(texture);
-                        let key = if atlas.sprites.contains_key(name) {
-                            name.to_owned()
-                        } else {
-                            format!("gui/sprites/{name}")
-                        };
-                        let Some(rect) = atlas.sprites.get(&key) else {
-                            return;
-                        };
-                        if !faces.contains_key(&key) {
-                            faces.insert(key, Some(rect_key(rect)));
-                        }
+                        format!("gui/sprites/{name}")
+                    };
+                    let Some(rect) = atlas.sprites.get(&key) else {
+                        return;
+                    };
+                    if !faces.contains_key(&key) {
+                        faces.insert(key, Some(rect_key(rect)));
                     }
                 }
                 _ => {}
@@ -372,7 +454,7 @@ fn face_skin_locations(draws: &[GuiDraw]) -> Arc<[String]> {
     draws
         .iter()
         .filter_map(|draw| match draw {
-            GuiDraw::Blit { texture, .. } => texture.strip_prefix("hfc:player_face/"),
+            GuiDraw::PlayerFace { skin, .. } => Some(skin.as_str()),
             _ => None,
         })
         .filter(|skin| skin.starts_with("skins/") || *skin == "horizon/offline_skin")
@@ -416,25 +498,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn name_cache_preserves_formatting_and_updates_only_changed_inputs() {
+        let mut cache = NameCache::default();
+        let mut board = horizon_client::scoreboard::Scoreboard::default();
+        let mut player = horizon_client::tab_list::TabPlayer::new(1, "Player");
+        board.add_team("team").prefix = serde_json::json!({"text":"A ","color":"red"});
+        board.add_to_team(&player.name, "team");
+        let first = cache.component(&player, &board);
+        player.latency = 123;
+        assert_eq!(cache.component(&player, &board), first);
+        board.team_mut("team").unwrap().prefix = serde_json::json!({"text":"B ","color":"blue"});
+        let changed = cache.component(&player, &board);
+        assert_ne!(changed, first);
+        assert_eq!(
+            changed,
+            super::super::host_component(&horizon_client::tab_list::name_for_display(
+                &player, &board
+            ))
+        );
+        player.game_mode = horizon_client::tab_list::SPECTATOR;
+        let spectator = cache.component(&player, &board);
+        assert_ne!(spectator, changed);
+        player.display_name = Some(serde_json::json!({"text":"Custom","bold":true}));
+        let custom = cache.component(&player, &board);
+        assert_ne!(custom, spectator);
+        assert_eq!(
+            custom,
+            super::super::host_component(&horizon_client::tab_list::name_for_display(
+                &player, &board
+            ))
+        );
+    }
+
+    #[test]
     fn downloaded_faces_are_retained_once_per_display_list() {
-        let blit = |texture: &str| GuiDraw::Blit {
-            texture: texture.into(),
+        let face = |skin: &str| GuiDraw::PlayerFace {
+            skin: skin.into(),
+            fallback: "entity/player/wide/steve".into(),
             x: 0,
             y: 0,
             width: 8,
             height: 8,
-            u0: 0.0,
-            u1: 1.0,
-            v0: 0.0,
-            v1: 1.0,
         };
         let draws = [
-            blit("hfc:player_face/skins/one"),
-            blit("hfc:player_face/skins/one"),
-            blit("minecraft:icon/link"),
-            blit("hfc:player_face/entity/player/wide/steve"),
-            blit("hfc:player_face/horizon/offline_skin"),
-            blit("hfc:player_face/skins/two"),
+            face("skins/one"),
+            face("skins/one"),
+            face("entity/player/wide/steve"),
+            face("horizon/offline_skin"),
+            face("skins/two"),
         ];
         assert_eq!(
             face_skin_locations(&draws).as_ref(),

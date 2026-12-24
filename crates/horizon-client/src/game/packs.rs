@@ -425,6 +425,10 @@ impl Game<'_> {
         // The new atlas's skin and map slots are blank: players and maps
         // upload into it again instead of naming sprites it does not have.
         self.skin_slots.forget();
+        self.fabric_face_slots.forget();
+        self.fabric_faces_drawn = None;
+        self.fabric_faces_kept = None;
+        self.fabric_faces_ready = None;
         self.skin_downloads
             .borrow_mut()
             .set_resource_root(self.options.resources.clone());

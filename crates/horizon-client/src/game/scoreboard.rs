@@ -820,6 +820,18 @@ impl Game<'_> {
             (downloads.take_ready(), downloads.take_drawn())
         };
         self.skin_slots.next_frame(drawn);
+        let drawn = self.fabric_faces_drawn.take();
+        if !same_face_list(drawn.as_ref(), self.fabric_faces_kept.as_ref()) {
+            self.fabric_face_slots.next_frame(
+                drawn
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .cloned()
+                    .collect(),
+            );
+        }
+        self.fabric_faces_kept = drawn;
         for (location, rgba) in ready {
             self.store_skin(location, rgba);
         }
@@ -918,21 +930,12 @@ impl Game<'_> {
         if !shown {
             return;
         }
-        // The faces of the players the list shows.
-        let faces: std::collections::HashSet<u128> = self
-            .tab_list
-            .displayed_ids(&players, &self.score.board)
-            .iter()
-            .copied()
-            .collect();
-        for p in players.iter_mut().filter(|p| faces.contains(&p.uuid)) {
-            p.skin = self.face_skin(p.uuid, &p.skin);
-        }
         drop(player_snapshot);
         if fabric && !has_objective {
             let (width, height) = (batch.width as i32, batch.height as i32);
             if self.fabric_tab.refresh_due(width, height, &self.gui.atlas) {
                 let _profile = super::fabric_bridge::profile::span("tab_submit");
+                self.fabric_tab.retain_names(&players);
                 let frame = hfc_runtime::bridge::PlayerListFrame {
                     width,
                     height,
@@ -961,14 +964,9 @@ impl Game<'_> {
                                 .players_team(&p.name)
                                 .map(|t| t.name.clone()),
                             show_hat: p.show_hat,
-                            skin: if self.gui.atlas.sprites.contains_key(&p.skin) {
-                                p.skin.clone()
-                            } else {
-                                tab_list::default_skin(p.uuid).to_owned()
-                            },
-                            display: Some(super::fabric_bridge::host_component(
-                                &tab_list::name_for_display(p, &self.score.board),
-                            )),
+                            skin: p.skin.clone(),
+                            fallback_skin: tab_list::default_skin(p.uuid).to_owned(),
+                            display: Some(self.fabric_tab.name_component(p, &self.score.board)),
                         })
                         .collect(),
                 };
@@ -985,6 +983,15 @@ impl Game<'_> {
             if self.fabric_tab.defer_native() {
                 return;
             }
+        }
+        let faces: std::collections::HashSet<u128> = self
+            .tab_list
+            .displayed_ids(&players, &self.score.board)
+            .iter()
+            .copied()
+            .collect();
+        for p in players.iter_mut().filter(|p| faces.contains(&p.uuid)) {
+            p.skin = self.face_skin(p.uuid, &p.skin);
         }
         let board = &self.score.board;
         let objective = board.display_objective(sb::SLOT_LIST);
@@ -1011,11 +1018,64 @@ impl Game<'_> {
         let draws = self.tab_list.layout(&inputs, &self.gui.atlas.font);
         horizon_client::hud_layout::paint(batch, &self.gui.atlas, &draws);
     }
-    fn retain_fabric_tab_skins(&mut self, locations: &[String]) {
+    fn retain_fabric_tab_skins(&mut self, locations: &std::sync::Arc<[String]>) {
         let _profile = super::fabric_bridge::profile::span("tab_skin_residency");
-        for skin in locations {
-            self.again_skin(skin);
+        self.fabric_faces_drawn = Some(std::sync::Arc::clone(locations));
+        if same_face_list(Some(locations), self.fabric_faces_ready.as_ref()) {
+            return;
         }
+        if !same_face_list(Some(locations), self.fabric_faces_kept.as_ref()) {
+            self.fabric_face_slots
+                .next_frame(locations.iter().cloned().collect());
+            self.fabric_faces_kept = Some(std::sync::Arc::clone(locations));
+        }
+        let mut all_ready = true;
+        for skin in locations.iter() {
+            let key = horizon_client::skins::packed_face_key(skin);
+            if self.gui.atlas.sprites.contains_key(&key) {
+                continue;
+            }
+            let image = self
+                .skin_downloads
+                .borrow()
+                .image(skin)
+                .and_then(horizon_client::skins::packed_face);
+            let Some(image) = image else {
+                self.again_skin(skin);
+                all_ready = false;
+                continue;
+            };
+            let Some((slot, evicted)) = self.fabric_face_slots.place(skin.clone()) else {
+                all_ready = false;
+                continue;
+            };
+            if let Some(old) = evicted {
+                self.gui
+                    .atlas
+                    .sprites
+                    .remove(&horizon_client::skins::packed_face_key(&old));
+            }
+            let Some(rect) = self
+                .gui
+                .atlas
+                .sprites
+                .get(&format!("horizon/face{slot}"))
+                .copied()
+            else {
+                all_ready = false;
+                continue;
+            };
+            let (w, h) = (self.gui.atlas.width as f32, self.gui.atlas.height as f32);
+            self.map_patches.push(horizon_client::font::Patch {
+                x: (rect.u0 * w).round() as u32,
+                y: (rect.v0 * h).round() as u32,
+                width: 16,
+                height: 8,
+                rgba: image,
+            });
+            self.gui.atlas.sprites.insert(key, rect);
+        }
+        self.fabric_faces_ready = all_ready.then(|| std::sync::Arc::clone(locations));
     }
     fn replay_fabric_tab(&mut self, batch: &mut HudBatch, draws: &[hfc_runtime::minecraft::GuiDraw]) {
         let _profile = super::fabric_bridge::profile::span("tab_replay");
@@ -1028,7 +1088,17 @@ impl Game<'_> {
             }
         }
     }
+}
 
+fn same_face_list(
+    a: Option<&std::sync::Arc<[String]>>,
+    b: Option<&std::sync::Arc<[String]>>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn tab_players_needed(shown: bool, changed: bool) -> bool {

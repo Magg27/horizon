@@ -39,7 +39,7 @@ pub(in super::super) fn translate_draw(draw: &mut GuiDraw, dx: i32, dy: i32) {
             *x += dx;
             *y += dy;
         }
-        GuiDraw::Blit { x, y, .. } => {
+        GuiDraw::Blit { x, y, .. } | GuiDraw::PlayerFace { x, y, .. } => {
             *x += dx;
             *y += dy;
         }
@@ -188,6 +188,53 @@ pub(in super::super) fn replay_fabric_draws_ref(
                     }
                 }
             }
+            GuiDraw::PlayerFace {
+                ref skin,
+                ref fallback,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let packed_key = horizon_client::skins::packed_face_key(skin);
+                let packed = atlas.sprites.get(&packed_key).copied();
+                let rect = packed
+                    .or_else(|| {
+                        atlas
+                            .sprites
+                            .get(skin.strip_prefix("minecraft:").unwrap_or(skin))
+                            .copied()
+                    })
+                    .or_else(|| {
+                        atlas
+                            .sprites
+                            .get(fallback.strip_prefix("minecraft:").unwrap_or(fallback))
+                            .copied()
+                    });
+                if let Some(rect) = rect {
+                    let (du, dv) = (rect.u1 - rect.u0, rect.v1 - rect.v0);
+                    let (offsets, v, step_x, step_y) = if packed.is_some() {
+                        ([0.0, 0.5], 0.0, 0.5, 1.0)
+                    } else {
+                        ([0.125, 0.625], 0.125, 0.125, 0.125)
+                    };
+                    for u in offsets {
+                        let mut face = rect;
+                        face.u0 = rect.u0 + du * u;
+                        face.u1 = rect.u0 + du * (u + step_x);
+                        face.v0 = rect.v0 + dv * v;
+                        face.v1 = rect.v0 + dv * (v + step_y);
+                        batch.rect_uv(
+                            x as f32,
+                            y as f32,
+                            width as f32,
+                            height as f32,
+                            face,
+                            u32::MAX,
+                        );
+                    }
+                }
+            }
             hfc_runtime::minecraft::GuiDraw::Blit {
                 ref texture,
                 x,
@@ -199,12 +246,6 @@ pub(in super::super) fn replay_fabric_draws_ref(
                 v0,
                 v1,
             } => {
-                if let Some(skin) = texture.strip_prefix("hfc:player_face/") {
-                    let mut face = Vec::new();
-                    horizon_client::tab_list::face(&mut face, skin, x, y, width, true, false, u32::MAX);
-                    horizon_client::hud_layout::paint(batch, atlas, &face);
-                    continue;
-                }
                 let name = texture.strip_prefix("minecraft:").unwrap_or(&texture);
                 // A widget identifier is `minecraft:widget/button`; the
                 // HUD atlas stores the same vanilla sprite as

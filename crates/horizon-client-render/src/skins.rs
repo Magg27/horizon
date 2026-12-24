@@ -1155,6 +1155,24 @@ impl Downloader {
     }
 }
 
+pub fn packed_face(rgba: &[u8]) -> Option<Vec<u8>> {
+    if rgba.len() != 64 * 64 * 4 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(16 * 8 * 4);
+    for y in 8..16 {
+        for x in [8, 40] {
+            let start = (y * 64 + x) * 4;
+            out.extend_from_slice(&rgba[start..start + 8 * 4]);
+        }
+    }
+    Some(out)
+}
+
+pub fn packed_face_key(skin: &str) -> String {
+    format!("horizon/face/{skin}")
+}
+
 /// Which downloaded skins and capes hold the atlas's skin slots
 /// (`hud::SKIN_SLOTS`). Vanilla's `SkinManager.TextureCache.getOrLoad`
 /// registers a texture per skin and keeps it. Here the slots are shared: a
@@ -1250,6 +1268,47 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packed_face_preserves_base_and_hat_pixels() {
+        let mut image = vec![0; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                image[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4]
+                    .copy_from_slice(&[x as u8, y as u8, 7, 123]);
+            }
+        }
+        let packed = super::packed_face(&image).unwrap();
+        assert_eq!(packed.len(), 16 * 8 * 4);
+        for y in 0..8 {
+            for x in 0..16 {
+                let source_x = if x < 8 { x + 8 } else { x + 32 };
+                let offset = (y * 16 + x) * 4;
+                assert_eq!(
+                    &packed[offset..offset + 4],
+                    &[source_x as u8, (y + 8) as u8, 7, 123]
+                );
+            }
+        }
+        assert!(super::packed_face(&[]).is_none());
+    }
+
+    #[test]
+    fn face_slots_can_hold_a_large_roster_without_evicting_visible_faces() {
+        let mut slots = super::SkinSlots::new(crate::hud::FACE_SLOTS);
+        let drawn: std::collections::HashSet<_> =
+            (0..600).map(|id| format!("skins/{id}")).collect();
+        for skin in &drawn {
+            assert!(slots.place(skin.clone()).unwrap().1.is_none());
+        }
+        slots.next_frame(drawn.clone());
+        for id in 600..900 {
+            if let Some((_, evicted)) = slots.place(format!("skins/{id}")) {
+                assert!(evicted.is_none_or(|skin| !drawn.contains(&skin)));
+            }
+        }
+        assert!(drawn.iter().all(|skin| slots.contains(skin)));
+    }
+
     #[test]
     fn head_profile_cache_matches_uncached_and_is_bounded() {
         use base64::Engine;

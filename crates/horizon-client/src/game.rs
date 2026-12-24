@@ -2358,6 +2358,7 @@ struct Game<'a> {
     last_device_recovery: Option<Instant>,
     /// CPU geometry storage retained across frames, including empty/title frames.
     entity_vertices: Vec<Vertex>,
+    hud_vertices: Vec<horizon_client::hud::HudVertex>,
     /// Horizon Extras' dynamic lights this frame (`dynamic_lights.rs`), and how brightly each
     /// item glows (built the first time the extra is on).
     dynamic_lights: Vec<[f32; 4]>,
@@ -2756,6 +2757,10 @@ struct Game<'a> {
     /// and mannequins) resolve through the services in the background.
     skin_profiles: RefCell<horizon_client::skins::Resolver>,
     skin_slots: horizon_client::skins::SkinSlots,
+    fabric_face_slots: horizon_client::skins::SkinSlots,
+    fabric_faces_drawn: Option<std::sync::Arc<[String]>>,
+    fabric_faces_kept: Option<std::sync::Arc<[String]>>,
+    fabric_faces_ready: Option<std::sync::Arc<[String]>>,
     /// Cosmetics on players (game/cosmetics.rs), off by default.
     cosmetics: cosmetics::Cosmetics,
     /// 3D skin layers: each player's outer layer as one slab per painted
@@ -5897,6 +5902,7 @@ impl Game<'_> {
     fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
         self.pad.guide_shown.clear();
         let mut batch = HudBatch::new(size);
+        batch.vertices = std::mem::take(&mut self.hud_vertices);
         batch.glint_colour = self.settings.extras.pvp.tweaks.glint_texel();
         // GlobalSettingsUniform's GameTime, for a resource pack's text shader.
         batch.game_time = ((self.world.game_time.rem_euclid(24000)) as f32
@@ -8560,6 +8566,10 @@ impl Game<'_> {
     /// (skins, maps, the themed UI's glyphs and corners) has to be drawn again.
     pub(super) fn forget_atlas_slots(&mut self) {
         self.skin_slots.forget();
+        self.fabric_face_slots.forget();
+        self.fabric_faces_drawn = None;
+        self.fabric_faces_kept = None;
+        self.fabric_faces_ready = None;
         self.maps.slots.forget();
         self.trim_slots.forget();
         self.map_patches.clear();
@@ -10064,6 +10074,10 @@ impl Game<'_> {
         self.frame_drawn = matches!(result, Ok(true));
         // Restore storage even when rendering fails (for example, a lost surface).
         self.entity_vertices = entities;
+        if hud.vertices.capacity() <= 262_144 {
+            hud.vertices.clear();
+            self.hud_vertices = std::mem::take(&mut hud.vertices);
+        }
         *self.entity_spans.get_mut() = entity_spans;
         *self.entity_motion.get_mut() = entity_motion;
         *self.entity_motion_posed.get_mut() = entity_motion_posed;
@@ -12040,6 +12054,7 @@ impl<'a> Game<'a> {
             renderer: None,
             last_device_recovery: None,
             entity_vertices: Vec::new(),
+            hud_vertices: Vec::new(),
             dynamic_lights: Vec::new(),
             luminance: Default::default(),
             see_through_vertices: Vec::new(),
@@ -12268,6 +12283,12 @@ impl<'a> Game<'a> {
             }),
             skin_profiles: RefCell::new(horizon_client::skins::Resolver::new()),
             skin_slots: horizon_client::skins::SkinSlots::new(horizon_client::hud::SKIN_SLOTS),
+            fabric_face_slots: horizon_client::skins::SkinSlots::new(
+                horizon_client::hud::FACE_SLOTS,
+            ),
+            fabric_faces_drawn: None,
+            fabric_faces_kept: None,
+            fabric_faces_ready: None,
             cosmetics: Default::default(),
             skin_3d: Default::default(),
             trim_slots: Default::default(),

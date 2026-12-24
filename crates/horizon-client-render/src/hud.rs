@@ -149,6 +149,7 @@ pub const MOD_IMAGE_SIZE: u32 = 1024;
 /// (`skins::SkinSlots`): skins drawn in the last frame keep theirs, and a
 /// skin past them shows the default skin until a slot frees up.
 pub const SKIN_SLOTS: usize = 128;
+pub const FACE_SLOTS: usize = 768;
 /// Reused by the visible rows of the classic world selector.
 pub const WORLD_ICON_SLOTS: usize = 32;
 /// Atlas slots for the pack icons on the pack screen, one per icon drawn
@@ -930,6 +931,9 @@ impl HudAtlas {
         // Downloaded skins (game/scoreboard.rs).
         for i in 0..SKIN_SLOTS {
             images.push((format!("horizon/skin{i}"), 64, 64, Vec::new()));
+        }
+        for i in 0..FACE_SLOTS {
+            images.push((format!("horizon/face{i}"), 16, 8, Vec::new()));
         }
         for i in 0..TRIM_SLOTS {
             images.push((format!("horizon/trim{i}"), trim.0, trim.1, Vec::new()));
