@@ -4958,7 +4958,14 @@ impl Game<'_> {
                 );
                 // The chat's tree follows the server's now; a mod's commands
                 // go into it again (`chat_tree_for`).
-                let chat_tree = self.chat_tree_for(Some(&tree));
+                let roots: Vec<_> = tree.nodes[0]
+                    .children
+                    .iter()
+                    .map(|&id| tree.nodes[id].name().to_owned())
+                    .collect();
+                let literals = super::fabric_bridge::fabric_command_literals(&roots);
+                let chat_tree =
+                    super::chat::with_fabric_commands(self.chat_tree_for(Some(&tree)), &literals);
                 if let Some(r) = self.remote.as_mut() {
                     r.chat_tree = chat_tree;
                     r.chat_tree_received = true;

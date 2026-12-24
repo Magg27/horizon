@@ -140,6 +140,22 @@ fn with_studio_commands(base: &Dispatcher) -> Dispatcher {
     d
 }
 
+pub(super) fn with_fabric_commands(
+    mut tree: Dispatcher,
+    literals: &[hfc_runtime::bridge::ClientCommandLiteral],
+) -> Dispatcher {
+    for literal in literals {
+        let mut parent = 0;
+        for name in &literal.path {
+            parent = tree.literal(parent, name);
+        }
+        if literal.executable && tree.nodes[parent].command.is_none() {
+            tree.executes(parent, MOD_COMMAND);
+        }
+    }
+    tree
+}
+
 impl Game<'_> {
     /// The tree the chat box colours, completes and parses with for the
     /// world's connection: `base`, the tree the server sent, or the game's own
@@ -2242,6 +2258,44 @@ mod tests {
             vanilla.parse("help", &reg).executable().map(|e| e.1)
         );
         assert_eq!(shared.nodes.len(), vanilla.nodes.len());
+    }
+
+    #[test]
+    fn fabric_registered_literals_complete_without_replacing_server_commands() {
+        use hfc_runtime::bridge::ClientCommandLiteral;
+        let mut base = Dispatcher::new();
+        let server = base.literal(0, "server");
+        base.executes(server, "server-command");
+        let literal = |names: &[&str]| ClientCommandLiteral {
+            path: names.iter().map(|name| name.to_string()).collect(),
+            executable: true,
+        };
+        let tree = with_fabric_commands(
+            base,
+            &[
+                literal(&["example"]),
+                literal(&["example", "config"]),
+                literal(&["server"]),
+            ],
+        );
+        let reg = Registries::default();
+        let suggestions = |input: &str| {
+            tree.client_suggestions(&tree.parse(input, &reg), input.len(), &reg)
+                .1
+                .into_iter()
+                .map(|item| item.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(suggestions("exam"), ["example"]);
+        assert_eq!(suggestions("example c"), ["config"]);
+        assert_eq!(
+            tree.parse("example config", &reg).executable().unwrap().1,
+            MOD_COMMAND
+        );
+        assert_eq!(
+            tree.parse("server", &reg).executable().unwrap().1,
+            "server-command"
+        );
     }
 
     #[test]

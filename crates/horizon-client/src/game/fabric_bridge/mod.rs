@@ -64,6 +64,24 @@ fn started_fabric_bridge() -> Option<&'static Mutex<hfc_runtime::bridge::FabricB
     BRIDGE.get()
 }
 
+pub(super) fn fabric_command_literals(
+    roots: &[String],
+) -> Vec<hfc_runtime::bridge::ClientCommandLiteral> {
+    let Some(bridge) = started_fabric_bridge() else {
+        return Vec::new();
+    };
+    let Ok(mut bridge) = bridge.lock() else {
+        return Vec::new();
+    };
+    match bridge.register_client_command_literals(roots) {
+        Ok(literals) => literals,
+        Err(error) => {
+            log::warn!("Fabric command registration failed: {error}");
+            Vec::new()
+        }
+    }
+}
+
 pub(super) fn fabric_player_list_hook() -> bool {
     started_fabric_bridge().is_some() && PLAYER_LIST_HOOK.get().copied().unwrap_or(false)
 }
