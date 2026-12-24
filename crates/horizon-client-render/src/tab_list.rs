@@ -195,6 +195,12 @@ fn compare_ignore_case(a: &str, b: &str) -> Ordering {
 /// list order first, spectators last, team name, profile name ignoring
 /// case), at most 80 players.
 pub fn sorted_players<'a>(players: &'a [TabPlayer], board: &Scoreboard) -> Vec<&'a TabPlayer> {
+    let mut out = ordered_players(players, board);
+    out.truncate(80);
+    out
+}
+
+pub fn ordered_players<'a>(players: &'a [TabPlayer], board: &Scoreboard) -> Vec<&'a TabPlayer> {
     let mut out: Vec<_> = players
         .iter()
         .map(|p| {
@@ -212,7 +218,6 @@ pub fn sorted_players<'a>(players: &'a [TabPlayer], board: &Scoreboard) -> Vec<&
             .then_with(|| compare_utf16(team_a, team_b))
             .then_with(|| compare_ignore_case(&a.name, &b.name))
     });
-    out.truncate(80);
     out.into_iter().map(|(p, _)| p).collect()
 }
 
@@ -849,6 +854,27 @@ mod tests {
                 "frame {frame}"
             );
         }
+    }
+
+    #[test]
+    fn ordered_roster_preserves_every_player_and_vanilla_team_order() {
+        let mut board = Scoreboard::default();
+        board.add_team("first");
+        board.add_team("second");
+        let players: Vec<_> = (0..120)
+            .rev()
+            .map(|i| TabPlayer::new(i, format!("Player{i:03}")))
+            .collect();
+        for p in &players {
+            assert!(board.add_to_team(&p.name, if p.uuid % 2 == 0 { "second" } else { "first" }));
+        }
+        let full = ordered_players(&players, &board);
+        let expected: Vec<_> = (0..120)
+            .filter(|i| i % 2 == 1)
+            .chain((0..120).filter(|i| i % 2 == 0))
+            .collect();
+        assert_eq!(full.iter().map(|p| p.uuid).collect::<Vec<_>>(), expected);
+        assert_eq!(sorted_players(&players, &board), full[..80]);
     }
 
     #[test]

@@ -859,6 +859,8 @@ impl Game<'_> {
         self.fabric_tab.poll();
         if !shown || has_objective || !fabric {
             self.fabric_tab.hide();
+        } else {
+            self.fabric_tab.open();
         }
         if !tab_players_needed(shown, changed) {
             // World skins still need download polling and atlas residency checks.
@@ -867,8 +869,11 @@ impl Game<'_> {
             return;
         }
         let (width, height) = (batch.width as i32, batch.height as i32);
-        if shown && !changed && fabric && !has_objective
-            && (self.fabric_pending_ticks != 0 || !self.fabric_tab.refresh_due(width, height, &self.gui.atlas))
+        if shown
+            && !changed
+            && fabric
+            && !has_objective
+            && !self.fabric_tab.refresh_due(width, height, &self.gui.atlas)
             && let Some(draws) = self.fabric_tab.draws(width, height, &self.gui.atlas)
         {
             self.update_remote_skins();
@@ -926,30 +931,51 @@ impl Game<'_> {
         drop(player_snapshot);
         if fabric && !has_objective {
             let (width, height) = (batch.width as i32, batch.height as i32);
-            if self.fabric_pending_ticks == 0 && self.fabric_tab.refresh_due(width, height, &self.gui.atlas) {
+            if self.fabric_tab.refresh_due(width, height, &self.gui.atlas) {
                 let _profile = super::fabric_bridge::profile::span("tab_submit");
                 let frame = hfc_runtime::bridge::PlayerListFrame {
                     width,
                     height,
                     online: online_mode,
-                    header: self.tab_list.header.as_ref().map(super::fabric_bridge::host_component),
-                    footer: self.tab_list.footer.as_ref().map(super::fabric_bridge::host_component),
-                    players: players.iter().map(|p| hfc_runtime::bridge::ListedPlayer {
-                        uuid: p.uuid,
-                        name: p.name.clone(),
-                        latency: p.latency,
-                        game_mode: p.game_mode,
-                        list_order: p.list_order,
-                        show_hat: p.show_hat,
-                        skin: if self.gui.atlas.sprites.contains_key(&p.skin) {
-                            p.skin.clone()
-                        } else {
-                            tab_list::default_skin(p.uuid).to_owned()
-                        },
-                        display: Some(super::fabric_bridge::host_component(&tab_list::name_for_display(p, &self.score.board))),
-                    }).collect(),
+                    header: self
+                        .tab_list
+                        .header
+                        .as_ref()
+                        .map(super::fabric_bridge::host_component),
+                    footer: self
+                        .tab_list
+                        .footer
+                        .as_ref()
+                        .map(super::fabric_bridge::host_component),
+                    players: tab_list::ordered_players(&players, &self.score.board)
+                        .into_iter()
+                        .map(|p| hfc_runtime::bridge::ListedPlayer {
+                            uuid: p.uuid,
+                            name: p.name.clone(),
+                            latency: p.latency,
+                            game_mode: p.game_mode,
+                            list_order: p.list_order,
+                            team: self
+                                .score
+                                .board
+                                .players_team(&p.name)
+                                .map(|t| t.name.clone()),
+                            show_hat: p.show_hat,
+                            skin: if self.gui.atlas.sprites.contains_key(&p.skin) {
+                                p.skin.clone()
+                            } else {
+                                tab_list::default_skin(p.uuid).to_owned()
+                            },
+                            display: Some(super::fabric_bridge::host_component(
+                                &tab_list::name_for_display(p, &self.score.board),
+                            )),
+                        })
+                        .collect(),
                 };
-                self.fabric_tab.submit(frame, &self.gui.atlas);
+                let ticks = self.fabric_pending_ticks.min(4);
+                if self.fabric_tab.submit(frame, &self.gui.atlas, ticks) {
+                    self.fabric_pending_ticks -= ticks;
+                }
             }
             if let Some(draws) = self.fabric_tab.draws(width, height, &self.gui.atlas) {
                 self.replay_fabric_tab(batch, &draws);

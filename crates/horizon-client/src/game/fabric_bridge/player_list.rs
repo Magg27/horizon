@@ -9,6 +9,7 @@ type Key = (i32, i32, u64);
 struct Extracted {
     key: Key,
     completed: Instant,
+    first_attempt: bool,
     draws: Arc<Vec<GuiDraw>>,
 }
 
@@ -19,6 +20,8 @@ pub(in super::super) struct TabCache {
     visible: bool,
     hide_pending: bool,
     font_epoch: Option<u64>,
+    opened_at: Option<Instant>,
+    first_published: bool,
     geometry: Option<Geometry>,
 }
 
@@ -30,7 +33,25 @@ impl TabCache {
     pub fn poll(&mut self) {
         match self.worker.poll() {
             Some(Ok(Some(extracted))) if self.visible => {
-                if self.cached.as_ref().is_none_or(|old| old.key != extracted.key || old.draws != extracted.draws) {
+                if extracted.draws.is_empty() {
+                    super::profile::count("tab_empty_results", 1);
+                } else if !self.first_published {
+                    self.first_published = true;
+                    if super::profile::enabled()
+                        && let Some(opened) = self.opened_at
+                    {
+                        eprintln!(
+                            "HFC tab first accepted: elapsed={:?} draws={}",
+                            opened.elapsed(),
+                            extracted.draws.len()
+                        );
+                    }
+                }
+                if self
+                    .cached
+                    .as_ref()
+                    .is_none_or(|old| old.key != extracted.key || old.draws != extracted.draws)
+                {
                     self.geometry = None;
                 }
                 self.cached = Some(extracted);
@@ -43,7 +64,13 @@ impl TabCache {
         }
     }
 
+    pub fn open(&mut self) {
+        self.opened_at.get_or_insert_with(Instant::now);
+    }
+
     pub fn hide(&mut self) {
+        self.opened_at = None;
+        self.first_published = false;
         if self.visible {
             self.visible = false;
             self.cached = None;
@@ -121,18 +148,27 @@ impl TabCache {
             )
     }
 
-    pub fn submit(&mut self, frame: PlayerListFrame, atlas: &HudAtlas) {
+    pub fn submit(
+        &mut self,
+        frame: PlayerListFrame,
+        atlas: &HudAtlas,
+        pending_ticks: usize,
+    ) -> bool {
         let Some(bridge) = started_fabric_bridge() else {
-            return;
+            return false;
         };
         let key = (frame.width, frame.height, epoch(atlas));
         let font = (self.font_epoch != Some(key.2)).then(|| atlas.font.metrics_loader());
+        let first_attempt = self.cached.is_none();
         match self.worker.start(move || {
             let wait = Instant::now();
             let mut bridge = bridge.lock().ok()?;
             let waited = wait.elapsed();
             let start = Instant::now();
             let before = bridge.interp.heap.object_count();
+            for _ in 0..pending_ticks {
+                bridge.client_tick();
+            }
             if let Some(load_font) = font {
                 let font = load_font();
                 bridge.interp.heap.gui_font.set(key.2, move |component| {
@@ -155,15 +191,20 @@ impl TabCache {
             Some(Extracted {
                 key,
                 completed: Instant::now(),
+                first_attempt,
                 draws: Arc::new(draws),
             })
         }) {
             Ok(true) => {
                 self.visible = true;
                 self.font_epoch = Some(key.2);
+                true
             }
-            Ok(false) => {}
-            Err(error) => log::warn!("Could not start Fabric extraction worker: {error}"),
+            Ok(false) => false,
+            Err(error) => {
+                log::warn!("Could not start Fabric extraction worker: {error}");
+                false
+            }
         }
     }
 
@@ -285,7 +326,12 @@ fn dynamic_component(value: &serde_json::Value) -> bool {
 fn refresh_due(cached: Option<&Extracted>, key: Key, now: Instant) -> bool {
     cached.is_none_or(|cached| {
         cached.key != key
-            || now.saturating_duration_since(cached.completed) >= Duration::from_millis(250)
+            || now.saturating_duration_since(cached.completed)
+                >= Duration::from_millis(if cached.first_attempt && cached.draws.is_empty() {
+                    50
+                } else {
+                    250
+                })
     })
 }
 
@@ -309,12 +355,46 @@ mod tests {
     }
 
     #[test]
+    fn first_empty_result_retries_after_a_tick_but_later_empty_results_wait() {
+        let now = Instant::now();
+        let key = (640, 360, 1);
+        let mut cached = Extracted {
+            key,
+            completed: now,
+            first_attempt: true,
+            draws: Arc::new(Vec::new()),
+        };
+        assert!(!refresh_due(
+            Some(&cached),
+            key,
+            now + Duration::from_millis(49)
+        ));
+        assert!(refresh_due(
+            Some(&cached),
+            key,
+            now + Duration::from_millis(50)
+        ));
+        cached.first_attempt = false;
+        assert!(!refresh_due(
+            Some(&cached),
+            key,
+            now + Duration::from_millis(50)
+        ));
+        assert!(refresh_due(
+            Some(&cached),
+            key,
+            now + Duration::from_millis(250)
+        ));
+    }
+
+    #[test]
     fn refreshes_held_overlay_and_invalidates_dimensions_and_font() {
         let now = Instant::now();
         let key = (640, 360, 1);
         let cached = Extracted {
             key,
             completed: now,
+            first_attempt: false,
             draws: Arc::new(Vec::new()),
         };
         assert!(refresh_due(None, key, now));
