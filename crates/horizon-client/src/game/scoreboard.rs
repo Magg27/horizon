@@ -874,18 +874,11 @@ impl Game<'_> {
             && fabric
             && !has_objective
             && !self.fabric_tab.refresh_due(width, height, &self.gui.atlas)
-            && let Some(draws) = self.fabric_tab.draws(width, height, &self.gui.atlas)
+            && let Some((draws, skins)) = self.fabric_tab.draws(width, height, &self.gui.atlas)
         {
             self.update_remote_skins();
             self.publish_tab_object_skins();
-            for draw in draws.iter() {
-                if let hfc_runtime::minecraft::GuiDraw::Blit { texture, .. } = draw
-                    && let Some(skin) = texture.strip_prefix("hfc:player_face/")
-                    && (skin.starts_with("skins/") || skin == "horizon/offline_skin")
-                {
-                    self.again_skin(skin);
-                }
-            }
+            self.retain_fabric_tab_skins(&skins);
             self.replay_fabric_tab(batch, &draws);
             return;
         }
@@ -977,7 +970,8 @@ impl Game<'_> {
                     self.fabric_pending_ticks -= ticks;
                 }
             }
-            if let Some(draws) = self.fabric_tab.draws(width, height, &self.gui.atlas) {
+            if let Some((draws, skins)) = self.fabric_tab.draws(width, height, &self.gui.atlas) {
+                self.retain_fabric_tab_skins(&skins);
                 self.replay_fabric_tab(batch, &draws);
                 return;
             }
@@ -1006,6 +1000,12 @@ impl Game<'_> {
         };
         let draws = self.tab_list.layout(&inputs, &self.gui.atlas.font);
         horizon_client::hud_layout::paint(batch, &self.gui.atlas, &draws);
+    }
+    fn retain_fabric_tab_skins(&mut self, locations: &[String]) {
+        let _profile = super::fabric_bridge::profile::span("tab_skin_residency");
+        for skin in locations {
+            self.again_skin(skin);
+        }
     }
     fn replay_fabric_tab(&mut self, batch: &mut HudBatch, draws: &[hfc_runtime::minecraft::GuiDraw]) {
         let _profile = super::fabric_bridge::profile::span("tab_replay");

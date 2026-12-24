@@ -1,6 +1,7 @@
 use super::started_fabric_bridge;
 use hfc_runtime::{bridge::PlayerListFrame, minecraft::GuiDraw, snapshot::SnapshotJob};
 use horizon_client::hud::{HudAtlas, HudBatch, HudVertex, Rect};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ struct Extracted {
     completed: Instant,
     first_attempt: bool,
     draws: Arc<Vec<GuiDraw>>,
+    skin_locations: Arc<[String]>,
 }
 
 #[derive(Default)]
@@ -192,6 +194,7 @@ impl TabCache {
                 key,
                 completed: Instant::now(),
                 first_attempt,
+                skin_locations: face_skin_locations(&draws),
                 draws: Arc::new(draws),
             })
         }) {
@@ -208,19 +211,33 @@ impl TabCache {
         }
     }
 
-    pub fn draws(&self, width: i32, height: i32, atlas: &HudAtlas) -> Option<Arc<Vec<GuiDraw>>> {
+    pub fn draws(
+        &self,
+        width: i32,
+        height: i32,
+        atlas: &HudAtlas,
+    ) -> Option<(Arc<Vec<GuiDraw>>, Arc<[String]>)> {
         let cached = self.cached.as_ref()?;
-        (cached.key == (width, height, epoch(atlas)) && !cached.draws.is_empty())
-            .then(|| Arc::clone(&cached.draws))
+        (cached.key == (width, height, epoch(atlas)) && !cached.draws.is_empty()).then(|| {
+            (
+                Arc::clone(&cached.draws),
+                Arc::clone(&cached.skin_locations),
+            )
+        })
     }
 
     pub fn replay_cached(&self, batch: &mut HudBatch, atlas: &HudAtlas) -> bool {
-        let Some(geometry) = &self.geometry else { return false; };
+        let Some(geometry) = &self.geometry else {
+            return false;
+        };
+        let validation = super::profile::span("tab_geometry_validate");
         if geometry.key != geometry_key(batch, atlas)
             || geometry.faces.iter().any(|(skin, rect)| atlas.sprites.get(skin).map(rect_key) != *rect)
         {
             return false;
         }
+        drop(validation);
+        let _copy = super::profile::span("tab_geometry_copy");
         batch.vertices.extend_from_slice(&geometry.vertices);
         super::profile::count("geometry_hits", 1);
         true
@@ -228,7 +245,7 @@ impl TabCache {
 
     pub fn remember_geometry(&mut self, batch: &HudBatch, atlas: &HudAtlas, draws: &[GuiDraw], start: usize) {
         self.geometry = None;
-        let mut faces: Vec<(String, Option<RectKey>)> = Vec::new();
+        let mut faces: HashMap<String, Option<RectKey>> = HashMap::new();
         for draw in draws {
             match draw {
                 GuiDraw::Item { .. } => return,
@@ -240,8 +257,8 @@ impl TabCache {
                 }
                 GuiDraw::Blit { texture, .. } => {
                     if let Some(skin) = texture.strip_prefix("hfc:player_face/") {
-                        if !faces.iter().any(|(key, _)| key == skin) {
-                            faces.push((skin.to_owned(), atlas.sprites.get(skin).map(rect_key)));
+                        if !faces.contains_key(skin) {
+                            faces.insert(skin.to_owned(), atlas.sprites.get(skin).map(rect_key));
                         }
                     } else {
                         let name = texture.strip_prefix("minecraft:").unwrap_or(texture);
@@ -250,9 +267,11 @@ impl TabCache {
                         } else {
                             format!("gui/sprites/{name}")
                         };
-                        let Some(rect) = atlas.sprites.get(&key) else { return; };
-                        if !faces.iter().any(|(old, _)| old == &key) {
-                            faces.push((key, Some(rect_key(rect))));
+                        let Some(rect) = atlas.sprites.get(&key) else {
+                            return;
+                        };
+                        if !faces.contains_key(&key) {
+                            faces.insert(key, Some(rect_key(rect)));
                         }
                     }
                 }
@@ -261,7 +280,7 @@ impl TabCache {
         }
         self.geometry = Some(Geometry {
             key: geometry_key(batch, atlas),
-            faces,
+            faces: faces.into_iter().collect(),
             vertices: batch.vertices[start..].to_vec(),
         });
         super::profile::count("geometry_builds", 1);
@@ -282,7 +301,11 @@ fn rect_key(r: &Rect) -> RectKey {
     (r.u0.to_bits(), r.v0.to_bits(), r.u1.to_bits(), r.v1.to_bits(), r.w, r.h)
 }
 
-fn inline_atlas_dependencies(value: &serde_json::Value, atlas: &HudAtlas, keys: &mut Vec<(String, Option<RectKey>)>) {
+fn inline_atlas_dependencies(
+    value: &serde_json::Value,
+    atlas: &HudAtlas,
+    keys: &mut HashMap<String, Option<RectKey>>,
+) {
     match value {
         serde_json::Value::Array(items) => {
             for v in items { inline_atlas_dependencies(v, atlas, keys); }
@@ -292,8 +315,8 @@ fn inline_atlas_dependencies(value: &serde_json::Value, atlas: &HudAtlas, keys: 
                 && let Some(sprite) = fields.get("sprite").and_then(|v| v.as_str())
             {
                 let key = sprite.strip_prefix("minecraft:").unwrap_or(sprite);
-                if !keys.iter().any(|(old, _)| old == key) {
-                    keys.push((key.to_owned(), atlas.sprites.get(key).map(rect_key)));
+                if !keys.contains_key(key) {
+                    keys.insert(key.to_owned(), atlas.sprites.get(key).map(rect_key));
                 }
             }
             for v in fields.values() { inline_atlas_dependencies(v, atlas, keys); }
@@ -303,7 +326,29 @@ fn inline_atlas_dependencies(value: &serde_json::Value, atlas: &HudAtlas, keys: 
 }
 
 fn geometry_key(batch: &HudBatch, atlas: &HudAtlas) -> GeometryKey {
-    (atlas.revision, atlas.font.epoch(), atlas.object_skins_revision, batch.scale.to_bits(), batch.width.to_bits(), batch.height.to_bits())
+    (
+        atlas.revision,
+        atlas.font.epoch(),
+        atlas.object_skins_revision,
+        batch.scale.to_bits(),
+        batch.width.to_bits(),
+        batch.height.to_bits(),
+    )
+}
+
+fn face_skin_locations(draws: &[GuiDraw]) -> Arc<[String]> {
+    let mut seen = HashSet::new();
+    draws
+        .iter()
+        .filter_map(|draw| match draw {
+            GuiDraw::Blit { texture, .. } => texture.strip_prefix("hfc:player_face/"),
+            _ => None,
+        })
+        .filter(|skin| skin.starts_with("skins/") || *skin == "horizon/offline_skin")
+        .filter(|skin| seen.insert(*skin))
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+        .into()
 }
 
 fn dynamic_text(text: &str) -> bool {
@@ -340,6 +385,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn downloaded_faces_are_retained_once_per_display_list() {
+        let blit = |texture: &str| GuiDraw::Blit {
+            texture: texture.into(),
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+            u0: 0.0,
+            u1: 1.0,
+            v0: 0.0,
+            v1: 1.0,
+        };
+        let draws = [
+            blit("hfc:player_face/skins/one"),
+            blit("hfc:player_face/skins/one"),
+            blit("minecraft:icon/link"),
+            blit("hfc:player_face/entity/player/wide/steve"),
+            blit("hfc:player_face/horizon/offline_skin"),
+            blit("hfc:player_face/skins/two"),
+        ];
+        assert_eq!(
+            face_skin_locations(&draws).as_ref(),
+            &["skins/one", "horizon/offline_skin", "skins/two"]
+        );
+    }
+
+    #[test]
     fn geometry_never_freezes_dynamic_text() {
         assert!(dynamic_text("hello §Kworld"));
         assert!(dynamic_component(&serde_json::json!({"extra":[{"text":"x","obfuscated":true}]})));
@@ -363,6 +435,7 @@ mod tests {
             completed: now,
             first_attempt: true,
             draws: Arc::new(Vec::new()),
+            skin_locations: Arc::from([]),
         };
         assert!(!refresh_due(
             Some(&cached),
@@ -396,6 +469,7 @@ mod tests {
             completed: now,
             first_attempt: false,
             draws: Arc::new(Vec::new()),
+            skin_locations: Arc::from([]),
         };
         assert!(refresh_due(None, key, now));
         assert!(!refresh_due(
